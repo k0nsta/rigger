@@ -1,6 +1,6 @@
 ---
 worth: yes
-where: internal/action/brew.go:391
+where: internal/action/brew.go:375
 added: 2026-11-13
 ---
 # a third-party tap with Linux-invalid formulae fails the first apply on a fresh Mac
