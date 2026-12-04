@@ -1,6 +1,6 @@
 ---
 worth: yes
-where: cmd/rigger/status.go:38
+where: cmd/rigger/status.go:40
 added: 2026-10-30
 ---
 # a machine's profile is hard to see and hard to change
