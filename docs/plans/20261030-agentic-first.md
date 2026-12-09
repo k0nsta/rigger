@@ -169,8 +169,12 @@ overrides:
 - **Post-Completion**: a real sync on two machines, driven by an agent; the setup repo's own `overrides`; the release.
 
 ## Acceptance Criteria
-- Run: `make check`
 - Run: `go test -count=1 ./tests/`
+- `status`, `apply`, `adopt` and `validate` take `--json` and print one record that matches its golden file in `cmd/rigger/testdata/json/`; the `cmd/rigger` JSON tests show it.
+- Exit codes are 0 `done`, 1 `error`, 3 `needs_answers` and 4 `needs_person`, and every record after a run names its run log in `log`; the exit-code test in `cmd/rigger/main_test.go` shows it.
+- A second writer on the same repo gets a `busy` record under `--json` and a text message without it; `cmd/rigger/main_test.go` shows it.
+- A tap that fails once with "invalid syntax in tap" is tapped again and `brew bundle` runs; the tap cases in `internal/action/brew_test.go` show it.
+- `README.md` "Common tasks" shows the two ways a new file reaches every machine, one example each, and a row for keeping a setting different on one machine.
 - With no terminal, an agent reaches `done` on a sync with a partial commit and an incoming component using only `--json` and `--answers`; the e2e test shows it, and the stray round's unit test covers strays.
 - No record holds a secret value, a password or a credential snippet, including in `summary`, `steps`, `error` and `person`; the JSON tests show it.
 - Two machines that own `model` in one JSON file sync in turn with no conflict and keep their own values; the e2e test shows it.
@@ -185,13 +189,14 @@ overrides:
 
 - [ ] `Brew.Apply` taps each missing tap first, with one retry on "invalid syntax in tap" (Tap retry)
 - [ ] write tests: the unit (tap) cases in Testing Strategy; `TestBrewApplyTrustsTaps` still passes
-- [ ] `git rm` the backlog file; the PR closes #60
+- [ ] `git rm` the backlog file
 - [ ] run tests - must pass before task 2
 
 ### Task 2: Move sync into internal/syncflow, output unchanged
 **Files:**
 - Create: `internal/syncflow/syncflow.go`
 - Create: `internal/syncflow/dependency.go`
+- Create: `internal/syncflow/mocks/dependency_mock.go`
 - Create: `internal/syncflow/syncflow_test.go`
 - Modify: `cmd/rigger/sync.go`
 
@@ -218,6 +223,7 @@ overrides:
 - Modify: `internal/engine/engine.go`
 - Modify: `internal/engine/engine_test.go`
 - Modify: `internal/app/app.go`
+- Modify: `internal/app/app_test.go`
 - Modify: `internal/syncflow/syncflow.go`
 - Modify: `cmd/rigger/sync.go`
 - Modify: `cmd/rigger/sync_test.go`
@@ -242,7 +248,7 @@ overrides:
 - [ ] `SIGTERM` joins `NotifyContext`; a cancelled run ends its children and still writes a record
 - [ ] `LeakError{File, Rule}`, gitleaks through its JSON report
 - [ ] `validate --json`
-- [ ] write tests: golden records; one value on stdout on success, failure, a flag error and usage; the scrub with a split token; `leak` without a snippet
+- [ ] write tests: golden records; one value on stdout on success, failure, a flag error and usage; each state's exit code (0, 1, 3, 4) in `cmd/rigger/main_test.go`; the scrub with a split token; `leak` without a snippet
 - [ ] run tests - must pass before task 6
 
 ### Task 6: status --json
@@ -250,9 +256,10 @@ overrides:
 - Modify: `cmd/rigger/status.go`
 - Modify: `cmd/rigger/main_test.go`
 - Modify: `internal/app/app.go`
+- Modify: `internal/app/app_test.go`
 
 - [ ] the record in Technical Details without `overrides` (Task 9 adds it), exit 0 when readable; text output and its exit 1 unchanged
-- [ ] `op read` with a timeout; a failed or slow one is a per-component secret need under `--json`
+- [ ] `op read` with a 10 s timeout; a failed or slow one is a per-component secret need under `--json`
 - [ ] write tests: golden record; a missing secret by name only; off the default branch; `no_host`; `no_profile`; signed-out `op`
 - [ ] run tests - must pass before task 7
 
@@ -264,10 +271,11 @@ overrides:
 - Modify: `cmd/rigger/apply.go`
 - Modify: `cmd/rigger/adopt.go`
 - Modify: `cmd/rigger/tui.go`
+- Modify: `cmd/rigger/main_test.go`
 
 - [ ] the lock in Technical Details, released by the kernel when the process dies
 - [ ] `busy` record; a text message for the other front ends
-- [ ] write tests: a second writer waits and fails; a crashed holder does not block
+- [ ] write tests: a second writer waits and fails; a crashed holder does not block; in `cmd/rigger/main_test.go`, a held lock gives a `busy` record under `--json` and the text message without it
 - [ ] run tests - must pass before task 8
 
 ### Task 8: Raw-byte JSON keys
@@ -284,7 +292,9 @@ overrides:
 - Create: `cmd/rigger/filter.go`
 - Create: `cmd/rigger/filter_test.go`
 - Modify: `internal/state/state.go`
+- Modify: `internal/state/state_test.go`
 - Modify: `internal/app/app.go`
+- Modify: `internal/app/app_test.go`
 - Modify: `internal/syncer/syncer.go`
 - Modify: `internal/syncer/syncer_test.go`
 - Modify: `cmd/rigger/main.go`
@@ -304,6 +314,7 @@ overrides:
 - Create: `internal/action/override.go`
 - Create: `internal/action/override_test.go`
 - Modify: `internal/engine/engine.go`
+- Modify: `internal/engine/engine_test.go`
 - Modify: `internal/app/app.go`
 
 - [ ] the `override` action: probe, apply only where the live file lacks the key or was just linked, restat after a write, `Steps()` line
@@ -315,6 +326,7 @@ overrides:
 - Modify: `internal/syncflow/syncflow.go`
 - Modify: `internal/syncflow/syncflow_test.go`
 - Modify: `internal/state/state.go`
+- Modify: `internal/state/state_test.go`
 - Modify: `cmd/rigger/sync.go`
 - Modify: `cmd/rigger/sync_test.go`
 - Delete: `docs/backlog/per-machine-keys-in-shared-json.md`
@@ -323,7 +335,7 @@ overrides:
 - [ ] Live wins: before `Pull`, a changed owned value goes into the host file and is committed
 - [ ] the text prompt in Technical Details
 - [ ] write tests: a home path flags a key; another host's owner flags it; `model` is flagged on the first machine; an unflagged key goes to files; after `keep` the host file is committed and not in the files questions; `share` is not asked again; an owned key changed live goes into the host file and the pull keeps it
-- [ ] `git rm` the backlog file; the PR closes #64
+- [ ] `git rm` the backlog file
 - [ ] run tests - must pass before task 12
 
 ### Task 12: sync --json in rounds
@@ -332,7 +344,9 @@ overrides:
 - Create: `cmd/rigger/syncjson_test.go`
 - Modify: `cmd/rigger/sync.go`
 - Modify: `internal/syncflow/syncflow.go`
+- Modify: `internal/syncflow/syncflow_test.go`
 - Modify: `internal/syncer/syncer.go`
+- Modify: `internal/syncer/syncer_test.go`
 
 - [ ] an `Asker` that answers from `--answers` and returns `ErrNeedAnswers` with the step's questions; ids, values and defaults as in Technical Details; content hashes from `git hash-object`
 - [ ] `--answers` inline or `-`; cumulative; stale ids ignored; `invalid_answers` carries the questions
@@ -346,6 +360,7 @@ overrides:
 - Create: `cmd/rigger/person.go`
 - Create: `cmd/rigger/person_test.go`
 - Modify: `internal/syncflow/syncflow.go`
+- Modify: `internal/syncflow/syncflow_test.go`
 - Modify: `cmd/rigger/syncjson.go`
 
 - [ ] the refusing callback with a guarded mark; failures, sudo, secrets and dependents collected into `person` with the exact command
@@ -358,6 +373,7 @@ overrides:
 - Modify: `cmd/rigger/apply.go`
 - Modify: `cmd/rigger/adopt.go`
 - Modify: `internal/app/app.go`
+- Modify: `internal/app/app_test.go`
 - Modify: `cmd/rigger/main_test.go`
 
 - [ ] `apply --json` with `--dry-run`, `--only`, `--profile`, `link:` rounds and `needs_person`
@@ -389,13 +405,12 @@ overrides:
 - [ ] `SKILL.md`: "Running rigger" becomes the loop: `status --json`, `sync --json`, answer, repeat, with the same flags each round; run it when the person asks; picks the request does not cover go to the person; `needs_person` and `error.fix` are shown to them, not run; output that is not one JSON value is a failure; a long call runs in the background with its output in a file; never `--yes`. An `owned_key` question: answer from what the person said, ask when unsure. "New config or package" follows
 - [ ] usage text in `cmd/rigger/main.go` (with `filter`); `docs/setup-repo.md`: an "Agents" section with the record, states, exit codes and rounds; `overrides` under `hosts/<name>.yaml`, with the accepted risk; `README.md`: one line and a link
 - [ ] `README.md` "Common tasks": the two ways a new file reaches every machine, one example each (from `docs/backlog/readme-adding-files-flow.md`); a row "keep a setting different on one machine" (`overrides`); the "sort out a sync conflict" row says owned keys never conflict
-- [ ] `docs/plans/20261027-sync-tui.md`: ships as v0.3.0, `Asker` as here (`DecideFiles` gains discard and ignore there, in the JSON options too), Task 1 and the wording done here, its personal names removed; `docs/plans/20261008-background-sync.md`: the lock is done here
+- [ ] `docs/plans/20261027-sync-tui.md`: ships as v0.3.0, `Asker` as here (`DecideFiles` gains discard and ignore there, in the JSON options too), Task 1 and the wording done here, and `grep -nE 'claude\.ai|/home/|/Users/'` on it finds nothing; `docs/plans/20261008-background-sync.md`: the lock is done here
 - [ ] `CLAUDE.md`: `internal/syncflow`, `internal/jsonout`, `internal/jsonkeys` in Layout; `overrides` in Model; the filter and restat in Gotchas; land order: this plan (v0.2.0), then the sync TUI (v0.3.0)
 - [ ] write tests: the skill's frontmatter and marker still hold
-- [ ] `git rm` the backlog file; the PR closes #65
+- [ ] `git rm` the backlog file
 - [ ] run tests - must pass
-- [ ] review `CLAUDE.md`, `README.md`, `docs/setup-repo.md` and the Decisions above once more against the code
-- [ ] move this plan to `docs/plans/completed/`
+- [ ] check against the code: every subcommand in `cmd/rigger/main.go` usage is in `docs/setup-repo.md` or `README.md`; every `--json` field named in the "Agents" section exists in a golden record; every path in `CLAUDE.md` Layout exists
 
 ## Post-Completion
 *Items requiring manual intervention or external systems - no checkboxes, informational only*
@@ -403,4 +418,5 @@ overrides:
 - An agent runs a real sync on a machine through the skill: strays, a partial commit, an incoming component; check the picks and the commit it made.
 - The setup repo: add `overrides` for `claude/settings.json` (`model`, `effortLevel`) on each machine, then sync each in turn and check that the file no longer conflicts.
 - On a fresh Mac (the VM matrix), the first apply with a third-party tap passes.
+- The PR body closes #60, #64 and #65; move this plan to `docs/plans/completed/` before the landing push.
 - Release v0.2.0 (tag after master CI is green); upgrade on each machine and rerun `rigger skill install`, which replaces the marked file.
