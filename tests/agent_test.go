@@ -140,6 +140,7 @@ func TestAgentSyncNeedsPersonForMissingSecret(t *testing.T) {
 	require.Len(t, person, 1)
 	assert.Equal(t, "secret", person[0].(map[string]any)["needs"])
 	assert.Equal(t, []any{"TOKEN"}, person[0].(map[string]any)["keys"])
+	assert.Equal(t, []any{"needs-person"}, record["left"], "a component skipped for its secret is left")
 	assert.FileExists(t, filepath.Join(m.home, ".config", "agent", "rest"))
 	assert.Contains(t, gitIn(t, repo, "show", "origin/main:hosts/box.yaml"), "add:")
 }
@@ -351,4 +352,43 @@ func decodeAgentRecord(t *testing.T, data string) map[string]any {
 	var extra any
 	assert.Equal(t, io.EOF, dec.Decode(&extra), "expected exactly one JSON record: %s", data)
 	return record
+}
+
+func TestAgentApplyNeedsPersonForAskpass(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root needs no askpass")
+	}
+	if _, err := os.Stat("/usr/bin/sudo"); err != nil {
+		t.Skip("no sudo on this machine, so rigger starts no askpass")
+	}
+	remote := agentNeedsPersonRemote(t, `cmds: [{name: privileged, run: '"$SUDO_ASKPASS" prompt'}]`)
+	m := newMachine(t)
+	repo := filepath.Join(m.home, "setup")
+	m.rigger(true, "init", remote, "--dir", repo, "--no-run")
+	selectAgentComponents(t, repo)
+
+	record, _, stderr, err := runAgentJSON(m, false, "apply", "--json", "--repo", repo, "--host", "box")
+	requireAgentExit(t, err, 4)
+	assert.Equal(t, "needs_person", record["state"], stderr)
+	person := record["person"].([]any)
+	require.Len(t, person, 1)
+	assert.Equal(t, "sudo", person[0].(map[string]any)["needs"])
+	assert.Equal(t, "needs-person", person[0].(map[string]any)["component"])
+	assert.Equal(t, []any{"rest"}, record["applied"])
+	assert.Equal(t, []any{}, record["left"])
+}
+
+func TestAgentApplyListsSkippedComponentAsLeft(t *testing.T) {
+	remote := agentNeedsPersonRemote(t, `cmds: [{name: private, run: 'test -n "$TOKEN"', secrets: [TOKEN]}]`)
+	m := newMachine(t)
+	repo := filepath.Join(m.home, "setup")
+	m.rigger(true, "init", remote, "--dir", repo, "--no-run")
+	selectAgentComponents(t, repo)
+
+	record, _, stderr, err := runAgentJSON(m, false, "apply", "--json", "--repo", repo, "--host", "box")
+	requireAgentExit(t, err, 4)
+	assert.Equal(t, "needs_person", record["state"], stderr)
+	assert.Equal(t, []any{"rest"}, record["applied"])
+	assert.Equal(t, []any{"needs-person"}, record["left"])
+	assert.NotEmpty(t, record["log"])
 }

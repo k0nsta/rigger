@@ -44,6 +44,10 @@ func (c *cli) sync(ctx context.Context, args []string) error {
 		return errors.New("stdin is not a terminal: pass --yes")
 	}
 	s, sel, err := f.open(c.home)
+	// a machine with no host file also has no profile: name the host file, which is the fix
+	if s != nil && s.HostFile == nil {
+		return fmt.Errorf("hosts/%s.yaml %w: run rigger (or rigger apply) on this machine first", s.Host, app.ErrNoHost)
+	}
 	if err != nil {
 		return err
 	}
@@ -54,9 +58,6 @@ func (c *cli) sync(ctx context.Context, args []string) error {
 	}
 	defer func() { _ = lock.Close() }()
 	c.noteElsewhere(s)
-	if s.HostFile == nil {
-		return fmt.Errorf("hosts/%s.yaml %w: run rigger (or rigger apply) on this machine first", s.Host, app.ErrNoHost)
-	}
 	if rebaseInProgress(ctx, s.Exec, s.Repo) {
 		return syncer.ErrRebaseInProgress
 	}
