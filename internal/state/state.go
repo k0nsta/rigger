@@ -17,6 +17,8 @@ type Local struct {
 	Host string `yaml:"host,omitempty"`
 	// Seeds maps an expanded seed dst to the sha256 of its last render.
 	Seeds map[string]string `yaml:"seeds,omitempty"`
+	// SharedKeys are JSON keys this machine has chosen to keep in the shared repo.
+	SharedKeys map[string][]string `yaml:"shared_keys,omitempty"`
 }
 
 // ConfigDir is $XDG_CONFIG_HOME/rigger, else ~/.config/rigger.
@@ -38,6 +40,9 @@ func LoadLocal(path string) (*Local, error) {
 	}
 	if l.Seeds == nil {
 		l.Seeds = map[string]string{}
+	}
+	if l.SharedKeys == nil {
+		l.SharedKeys = map[string][]string{}
 	}
 	return &l, nil
 }
@@ -63,6 +68,8 @@ type HostFile struct {
 	IgnorePackages []string `yaml:"ignore_packages,omitempty"`
 	// Components is the old full-list format; when set it wins over Profile/Add/Remove.
 	Components []string `yaml:"components,omitempty"`
+	// Overrides are machine-specific JSON values, keyed by repo-relative path and JSON key path.
+	Overrides map[string]map[string]any `yaml:"overrides,omitempty"`
 }
 
 // HostPath is the host file for name in repo.

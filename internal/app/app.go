@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,10 +13,12 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/k0nsta/rigger/internal/action"
 	"github.com/k0nsta/rigger/internal/askpass"
 	"github.com/k0nsta/rigger/internal/engine"
+	"github.com/k0nsta/rigger/internal/jsonkeys"
 	"github.com/k0nsta/rigger/internal/manifest"
 	"github.com/k0nsta/rigger/internal/repo"
 	"github.com/k0nsta/rigger/internal/sh"
@@ -98,17 +101,59 @@ func Open(opts Options) (*Session, error) {
 			PrevRepo:   prevRepo(local.Repo, repoDir),
 			BackupRoot: filepath.Join(home, ".local", "state", "rigger", "backups"),
 		},
-		Runner:   s.Exec,
-		Secrets:  s.Secrets,
-		Local:    local,
-		Platform: s.Platform,
-		Host:     s.Host,
-		AppPaths: action.DefaultAppPaths(home),
+		Runner:    s.Exec,
+		Secrets:   s.Secrets,
+		Local:     local,
+		Platform:  s.Platform,
+		Host:      s.Host,
+		AppPaths:  action.DefaultAppPaths(home),
+		Overrides: hostOverrides(s.HostFile),
 	}
 	if err := s.mergeHostVars(s.Host, s.HostFile); err != nil {
 		return nil, err
 	}
+	if err := s.validateOverrides(); err != nil {
+		return nil, err
+	}
 	return s, nil
+}
+
+func (s *Session) validateOverrides() error {
+	if s.HostFile == nil {
+		return nil
+	}
+	for path, keys := range s.HostFile.Overrides {
+		clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(path)))
+		if path == "" || clean != path || filepath.IsAbs(path) || clean == ".." || strings.HasPrefix(clean, "../") || !strings.HasSuffix(clean, ".json") {
+			return fmt.Errorf("invalid_overrides: hosts/%s.yaml: invalid path %q", s.Host, path)
+		}
+		linked := false
+		for _, component := range s.Manifest.Components {
+			for _, link := range component.Links {
+				src := filepath.ToSlash(filepath.Clean(filepath.FromSlash(link.Src)))
+				if clean == src || strings.HasPrefix(clean, strings.TrimSuffix(src, "/")+"/") {
+					linked = true
+				}
+			}
+		}
+		if !linked {
+			return fmt.Errorf("invalid_overrides: hosts/%s.yaml: %s is not under a links entry", s.Host, path)
+		}
+		res, err := s.Exec.Run(context.Background(), sh.Cmd{Path: "git", Args: []string{"-C", s.Repo, "ls-files", "--error-unmatch", "--", path}})
+		if err != nil || res.Code != 0 {
+			return fmt.Errorf("invalid_overrides: hosts/%s.yaml: %s is not tracked", s.Host, path)
+		}
+		for key, value := range keys {
+			if _, _, err := jsonkeys.Get([]byte("{}"), key); err != nil {
+				return fmt.Errorf("invalid_overrides: hosts/%s.yaml: %s key %q: %w", s.Host, path, key, err)
+			}
+			encoded, err := json.Marshal(value)
+			if err != nil || !json.Valid(encoded) {
+				return fmt.Errorf("invalid_overrides: hosts/%s.yaml: %s key %q is not a JSON value", s.Host, path, key)
+			}
+		}
+	}
+	return nil
 }
 
 // prevRepo is the remembered repo path when the repo in use lives elsewhere.
@@ -165,7 +210,15 @@ func (s *Session) SetHost(name string) (string, error) {
 		return "", err
 	}
 	s.Host, s.HostFile, s.Engine.Host = name, hf, name
+	s.Engine.Overrides = hostOverrides(hf)
 	return name, nil
+}
+
+func hostOverrides(hf *state.HostFile) map[string]map[string]any {
+	if hf == nil {
+		return nil
+	}
+	return hf.Overrides
 }
 
 // mergeHostVars validates host overrides, validates destinations with the effective values,
@@ -202,6 +255,8 @@ func (s *Session) mergeHostVars(host string, hf *state.HostFile) error {
 }
 
 func (s *Session) opRead(ctx context.Context, ref string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	res, err := s.Exec.Run(ctx, sh.Cmd{Path: "op", Args: []string{"read", ref}})
 	if err != nil {
 		return "", err
@@ -210,6 +265,37 @@ func (s *Session) opRead(ctx context.Context, ref string) (string, error) {
 		return "", fmt.Errorf("op read failed: %s", strings.TrimSpace(res.Output))
 	}
 	return res.Output, nil
+}
+
+// PrepareJSONStatus resolves selected 1Password references before probing. References that
+// cannot be read are treated like missing secrets so status can report the affected components.
+func (s *Session) PrepareJSONStatus(ctx context.Context, sel Selection) {
+	wanted := map[string]bool{}
+	res, err := s.Manifest.Resolve(s.Platform, sel.Picked)
+	if err != nil {
+		return
+	}
+	for _, id := range res.Order {
+		component := s.Manifest.Component(id)
+		for _, seed := range component.Seeds {
+			for _, key := range seed.Secrets {
+				wanted[key] = true
+			}
+		}
+		for _, cmd := range component.Cmds {
+			for _, key := range cmd.Secrets {
+				wanted[key] = true
+			}
+		}
+	}
+	for key := range wanted {
+		if !s.Secrets.Has(key) {
+			continue
+		}
+		if _, err := s.Secrets.Get(ctx, key); err != nil {
+			s.Secrets.Unset(key)
+		}
+	}
 }
 
 // Selection is what to run: picked components and unpicked packages.
@@ -232,11 +318,19 @@ func (s *Session) Select(profile string, only []string) (Selection, error) {
 	hf := s.HostFile
 	switch {
 	case len(only) > 0:
+		if profile != "" {
+			if _, err := s.Manifest.ExpandProfile(profile); err != nil {
+				return sel, err
+			}
+		}
 		sel.Picked = only
+		sel.Profile = profile
 		if hf != nil {
 			sel.OneOff = true
-			sel.Profile = hf.Profile
-			sel.Exclude = s.hostExcludes(hf.Profile, hf)
+			if profile == "" {
+				sel.Profile = hf.Profile
+			}
+			sel.Exclude = s.hostExcludes(sel.Profile, hf)
 		}
 		return sel, nil
 	case hf != nil && (profile == "" || profile == hf.Profile):
@@ -353,6 +447,7 @@ func (s *Session) Save(sel Selection) error {
 	if s.HostFile != nil {
 		hf.IgnorePackages = s.HostFile.IgnorePackages
 		hf.Vars = s.HostFile.Vars
+		hf.Overrides = s.HostFile.Overrides
 	}
 	if err := hf.Save(state.HostPath(s.Repo, s.Host)); err != nil {
 		return err
@@ -369,15 +464,15 @@ func (s *Session) Origin(sel Selection, res manifest.Resolution, id string) stri
 	hostFile := fmt.Sprintf("hosts/%s.yaml", s.Host)
 	if hf := s.HostFile; hf != nil {
 		if slices.Contains(hf.Components, id) {
-			return "listed in " + hostFile
+			return "selected on this machine in " + hostFile
 		}
 		if slices.Contains(hf.Add, id) {
-			return "added in " + hostFile
+			return "added to this machine in " + hostFile
 		}
 	}
 	if sel.Profile != "" {
 		if ids, err := s.Manifest.ExpandProfile(sel.Profile); err == nil && slices.Contains(ids, id) {
-			return "in profile " + sel.Profile
+			return "in profile " + sel.Profile + ", which this machine uses"
 		}
 	}
 	return ""
@@ -511,13 +606,20 @@ func (s *Session) PlatformComponents() []*manifest.Component {
 	return out
 }
 
-// Adopt takes a live file back into the repo: a seed's template (secrets become ${VAR} again)
-// or a link target whose real file drifted from the repo (copied in, then linked). It returns
-// a one-line description of what changed.
-func (s *Session) Adopt(ctx context.Context, path string) (string, error) {
+// AdoptResult describes the change made while taking a live file back into the repo.
+type AdoptResult struct {
+	Path      string `json:"path"`
+	Component string `json:"component"`
+	Kind      string `json:"kind"`
+	Message   string `json:"message"`
+	Warning   string `json:"warning,omitempty"`
+}
+
+// Adopt takes a live file back into the setup repo and reports any warning separately.
+func (s *Session) Adopt(ctx context.Context, path string) (AdoptResult, error) {
 	abs, err := filepath.Abs(manifest.ExpandHome(path, s.Home))
 	if err != nil {
-		return "", err
+		return AdoptResult{}, err
 	}
 	env := s.Engine.Env
 	for _, c := range s.Manifest.Components {
@@ -528,17 +630,20 @@ func (s *Session) Adopt(ctx context.Context, path string) (string, error) {
 			}
 			hash, unmatched, err := seed.Adopt(ctx, s.Secrets)
 			if err != nil {
-				return "", err
+				return AdoptResult{}, err
 			}
 			s.Local.Seeds[seed.Dst] = hash
 			if err := s.Local.Save(s.LocalPath); err != nil {
-				return "", err
+				return AdoptResult{}, err
 			}
 			msg := fmt.Sprintf("%s: template %s updated from %s", c.ID, sd.Src, sh.Tilde(s.Home, seed.Dst))
+			result := AdoptResult{Path: sh.Tilde(s.Home, seed.Dst), Component: c.ID, Kind: "seed", Message: msg}
 			if len(unmatched) > 0 {
-				msg += fmt.Sprintf(" (warning: %s not found in the file, its placeholder is gone)", strings.Join(unmatched, ", "))
+				result.Warning = fmt.Sprintf("%s not found in the file, its placeholder is gone", strings.Join(unmatched, ", "))
+				msg += " (warning: " + result.Warning + ")"
 			}
-			return msg, nil
+			result.Message = msg
+			return result, nil
 		}
 		for _, l := range c.Links {
 			link := action.NewLink(env, l)
@@ -547,22 +652,22 @@ func (s *Session) Adopt(ctx context.Context, path string) (string, error) {
 			}
 			p, err := link.Probe()
 			if err != nil {
-				return "", err
+				return AdoptResult{}, err
 			}
 			switch p.Status {
 			case action.OK:
-				return fmt.Sprintf("%s: %s is already linked; edits are tracked in %s", c.ID, sh.Tilde(s.Home, link.Dst), l.Src), nil
+				return AdoptResult{Path: sh.Tilde(s.Home, link.Dst), Component: c.ID, Kind: "link", Message: fmt.Sprintf("%s: %s is already linked; edits are tracked in %s", c.ID, sh.Tilde(s.Home, link.Dst), l.Src)}, nil
 			case action.Differs:
 				if _, err := link.Apply(env, action.AdoptLive); err != nil {
-					return "", err
+					return AdoptResult{}, err
 				}
-				return fmt.Sprintf("%s: %s copied into %s and linked", c.ID, sh.Tilde(s.Home, link.Dst), l.Src), nil
+				return AdoptResult{Path: sh.Tilde(s.Home, link.Dst), Component: c.ID, Kind: "link", Message: fmt.Sprintf("%s: %s copied into %s and linked", c.ID, sh.Tilde(s.Home, link.Dst), l.Src)}, nil
 			default:
-				return "", fmt.Errorf("%s: %s is %s (%s); only a real file can be adopted", c.ID, sh.Tilde(s.Home, link.Dst), p.Status, p.Detail)
+				return AdoptResult{}, fmt.Errorf("%s: %s is %s (%s); only a real file can be adopted", c.ID, sh.Tilde(s.Home, link.Dst), p.Status, p.Detail)
 			}
 		}
 	}
-	return "", fmt.Errorf("%s is not a seed or link of any component: add it to %s first", path, manifest.FileName)
+	return AdoptResult{}, fmt.Errorf("%s is not a seed or link of any component: add it to %s first", path, manifest.FileName)
 }
 
 // StartAskpass routes sudo prompts of children to ask (see internal/askpass). It is a no-op

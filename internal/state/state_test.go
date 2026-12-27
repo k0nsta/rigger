@@ -24,7 +24,7 @@ func TestLocalRoundTrip(t *testing.T) {
 	assert.Empty(t, empty.Repo)
 	assert.NotNil(t, empty.Seeds)
 
-	l := &Local{Repo: "/r", Host: "mac", Seeds: map[string]string{"/h/.x": "abc"}}
+	l := &Local{Repo: "/r", Host: "mac", Seeds: map[string]string{"/h/.x": "abc"}, SharedKeys: map[string][]string{"claude/settings.json": {"model"}}}
 	require.NoError(t, l.Save(path))
 	info, err := os.Stat(path)
 	require.NoError(t, err)
@@ -44,7 +44,7 @@ func TestHostRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, missing)
 
-	h := &HostFile{Profile: "personal", Vars: map[string]string{"CODE": "~/code"}, Components: []string{"a", "b"}, ExcludePackages: []string{"x"}}
+	h := &HostFile{Profile: "personal", Vars: map[string]string{"CODE": "~/code"}, Components: []string{"a", "b"}, ExcludePackages: []string{"x"}, Overrides: map[string]map[string]any{"claude/settings.json": {"model": "opus"}}}
 	require.NoError(t, h.Save(path))
 	got, err := LoadHost(path)
 	require.NoError(t, err)

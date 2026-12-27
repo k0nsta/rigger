@@ -4,6 +4,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -15,24 +16,26 @@ import (
 
 // Action kinds.
 const (
-	KindBrew    = "brew"
-	KindApt     = "apt"
-	KindLink    = "link"
-	KindSeed    = "seed"
-	KindLayouts = "layouts"
-	KindCmd     = "cmd"
+	KindBrew     = "brew"
+	KindApt      = "apt"
+	KindLink     = "link"
+	KindSeed     = "seed"
+	KindLayouts  = "layouts"
+	KindCmd      = "cmd"
+	KindOverride = "override"
 )
 
 // Engine probes and applies components for one machine.
 type Engine struct {
-	Manifest *manifest.Manifest
-	Env      *action.Env
-	Runner   Runner
-	Secrets  *action.Secrets
-	Local    *state.Local
-	Platform string
-	Host     string
-	AppPaths action.AppPaths
+	Manifest  *manifest.Manifest
+	Env       *action.Env
+	Runner    Runner
+	Secrets   *action.Secrets
+	Local     *state.Local
+	Platform  string
+	Host      string
+	AppPaths  action.AppPaths
+	Overrides map[string]map[string]any
 
 	inventory *action.BrewInventory
 	brewKnown bool
@@ -46,16 +49,19 @@ type ActionStatus struct {
 	Status action.Status
 	Detail string
 
-	link      *action.Link
-	linkProbe action.LinkProbe
-	seed      *action.Seed
-	seedProbe action.SeedProbe
-	layouts   *action.Layouts
-	layProbe  action.LayoutsProbe
-	brew      *action.Brew
-	brewProbe action.BrewProbe
-	apt       *action.AptProbe
-	cmd       *action.Command
+	link            *action.Link
+	linkProbe       action.LinkProbe
+	seed            *action.Seed
+	seedProbe       action.SeedProbe
+	layouts         *action.Layouts
+	layProbe        action.LayoutsProbe
+	brew            *action.Brew
+	brewProbe       action.BrewProbe
+	apt             *action.AptProbe
+	cmd             *action.Command
+	override        *action.Override
+	overProbe       action.OverrideProbe
+	overrideLinkKey string
 }
 
 // Key identifies the action for decisions.
@@ -98,6 +104,61 @@ func (c ComponentStatus) Settled() bool { return c.State.Settled() }
 // OfferOnly reports whether the only thing to do is an optional layouts import, which needs
 // a pick in the TUI: apply --yes and status treat it as settled.
 func (c ComponentStatus) OfferOnly() bool { return c.State == action.FreshTarget }
+
+// Steps describes the work needed for this component in short, readable lines.
+func (c ComponentStatus) Steps() []string {
+	var steps []string
+	for _, a := range c.Actions {
+		if a.Status.Settled() || a.Status == action.NoSnapshot {
+			continue
+		}
+		switch a.Kind {
+		case KindBrew:
+			if names := packageNames(a.brewProbe.Missing); len(names) > 0 {
+				steps = append(steps, fmt.Sprintf("install %s (%s)", names, a.Target))
+			}
+		case KindApt:
+			if a.apt != nil && len(a.apt.Missing) > 0 {
+				steps = append(steps, "apt install "+strings.Join(a.apt.Missing, ", "))
+			}
+		case KindLink:
+			if a.link != nil {
+				steps = append(steps, fmt.Sprintf("link %s → %s", a.Target, filepath.ToSlash(a.link.Rel)))
+			}
+		case KindSeed:
+			steps = append(steps, "seed "+a.Target)
+		case KindLayouts:
+			steps = append(steps, "set layout in "+a.Target)
+		case KindCmd:
+			if a.cmd != nil {
+				name := a.cmd.Label()
+				line := fmt.Sprintf("run %q: %s", name, oneLine(a.cmd.Run))
+				if a.cmd.Check == "" {
+					line += " (runs every time)"
+				}
+				steps = append(steps, line)
+			}
+		case KindOverride:
+			if a.override != nil {
+				steps = append(steps, "set missing keys in "+a.Target)
+			}
+		}
+	}
+	return steps
+}
+
+func packageNames(packages []action.BrewPackage) string {
+	names := make([]string, 0, len(packages))
+	for _, pkg := range packages {
+		names = append(names, pkg.Name)
+	}
+	if len(names) > 5 {
+		return strings.Join(names[:5], ", ") + fmt.Sprintf(" and %d more", len(names)-5)
+	}
+	return strings.Join(names, ", ")
+}
+
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 // severity orders statuses; the worst action decides the component state.
 func severity(s action.Status) int {
@@ -158,6 +219,29 @@ func (e *Engine) probeComponent(ctx context.Context, c *manifest.Component, excl
 			return cs, err
 		}
 		add(ActionStatus{Kind: KindLink, Target: sh.Tilde(e.Env.Home, link.Dst), Status: p.Status, Detail: p.Detail, link: &link, linkProbe: p})
+		for path, values := range e.Overrides {
+			rel := filepath.Clean(filepath.FromSlash(path))
+			srcRoot := filepath.Clean(filepath.FromSlash(l.Src))
+			if rel != srcRoot && !strings.HasPrefix(rel, strings.TrimSuffix(srcRoot, string(filepath.Separator))+string(filepath.Separator)) {
+				continue
+			}
+			suffix, err := filepath.Rel(srcRoot, rel)
+			if err != nil {
+				return cs, err
+			}
+			src := filepath.Join(e.Env.Repo, rel)
+			dst := link.Dst
+			if suffix != "." {
+				dst = filepath.Join(dst, suffix)
+			}
+			o := action.Override{Repo: e.Env.Repo, Path: path, Src: src, Dst: dst, Values: values}
+			p, err := o.Probe()
+			if err != nil {
+				return cs, err
+			}
+			target := sh.Tilde(e.Env.Home, dst)
+			add(ActionStatus{Kind: KindOverride, Target: target, Status: p.Status, Detail: strings.Join(p.Keys, ", "), override: &o, overProbe: p, overrideLinkKey: (ActionStatus{Kind: KindLink, Target: sh.Tilde(e.Env.Home, link.Dst)}).Key()})
+		}
 	}
 	for _, s := range c.Seeds {
 		seed := action.NewSeed(e.Env, s)

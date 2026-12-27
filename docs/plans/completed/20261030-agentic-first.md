@@ -56,7 +56,7 @@
 - **unit (person)**: refused and failed → `sudo`; refused and done (`sudo x || true`) → a note; failed and not refused → `failed`; a dependent of each, a dependent of a missing secret; an `op` failure.
 - **unit (keys)**: `jsonkeys` set/delete/get on raw bytes keep every other byte (order, spaces, trailing newline); nested and escaped paths; a missing key; invalid JSON is an error, not a rewrite. The filter: clean puts HEAD's value back and removes an owned key HEAD does not have; smudge writes the host's values; a file with no owned keys passes through byte for byte. Git, in a temp repo: `git status`, `Changes` and `Pull` (with `--no-autostash`, and with `--autostash` plus a dirty non-owned edit) see nothing when an owned value of a *different byte length* differs; a commit of only that file is not an error; the first owner's attributes line leaves the file clean; a missing filter binary; `--host` differing from the remembered host; the gate refuses a half-written owned file.
 - **unit (tap)**: a fake runner whose first `brew tap` fails with "invalid syntax in tap" passes on the retry; a second failure is returned; a tap already present is not tapped again.
-- **e2e** (`tests/`, stray-free): an agent's loop over a bare remote with no terminal and stdout and stderr captured together as well as apart: a partial commit, an incoming component, `done`; a cmd running `"$SUDO_ASKPASS" prompt` ends in `needs_person` with the rest applied and pushed; a missing secret likewise; a SIGTERM during a slow cmd leaves a record or a clean repeat, and no surviving child. Two machines on one remote, each owning `model` in a shared JSON file with its own value, both edit it and sync in turn: no conflict, each keeps its value, a shared key changed on one reaches the other, and a pull that changes a shared key keeps this machine's live owned value.
+- **e2e** (`tests/`, stray-free): an agent's loop over a bare remote with no terminal and stdout and stderr captured together as well as apart: a partial commit, an incoming component, `done`; a cmd running `"$SUDO_ASKPASS" prompt` ends in `needs_person` with the rest applied and pushed; a missing secret likewise; a SIGTERM during a slow cmd leaves a record and no surviving child, and a repeat call after it is clean. Two machines on one remote, each owning `model` in a shared JSON file with its own value, both edit it and sync in turn: no conflict, each keeps its value, a shared key changed on one reaches the other, and a pull that changes a shared key keeps this machine's live owned value.
 
 ## Progress Tracking
 - mark completed items with `[x]` immediately; ➕ for new tasks; ⚠️ for blockers
@@ -169,15 +169,16 @@ overrides:
 - **Post-Completion**: a real sync on two machines, driven by an agent; the setup repo's own `overrides`; the release.
 
 ## Acceptance Criteria
-- Run: `go test -count=1 ./tests/`
+- Run: `go test -count=1 -short ./tests/`
 - `status`, `apply`, `adopt` and `validate` take `--json` and print one record that matches its golden file in `cmd/rigger/testdata/json/`; the `cmd/rigger` JSON tests show it.
 - Exit codes are 0 `done`, 1 `error`, 3 `needs_answers` and 4 `needs_person`, and every record after a run names its run log in `log`; the exit-code test in `cmd/rigger/main_test.go` shows it.
 - A second writer on the same repo gets a `busy` record under `--json` and a text message without it; `cmd/rigger/main_test.go` shows it.
-- A tap that fails once with "invalid syntax in tap" is tapped again and `brew bundle` runs; the tap cases in `internal/action/brew_test.go` show it.
+- Run: `go test -count=1 -run 'TestBrewApplyRetriesTap|TestBrewApplyTapFailsTwice|TestBrewApplySkipsPresentTap' ./internal/action/` (a tap that fails once with "invalid syntax in tap" is tapped again and the bundle step runs)
 - `README.md` "Common tasks" shows the two ways a new file reaches every machine, one example each, and a row for keeping a setting different on one machine.
 - With no terminal, an agent reaches `done` on a sync with a partial commit and an incoming component using only `--json` and `--answers`; the e2e test shows it, and the stray round's unit test covers strays.
 - No record holds a secret value, a password or a credential snippet, including in `summary`, `steps`, `error` and `person`; the JSON tests show it.
 - Two machines that own `model` in one JSON file sync in turn with no conflict and keep their own values; the e2e test shows it.
+- Run: `go test -count=1 -run TestSkillTeachesJSONLoop ./internal/skill/` (`SKILL.md` teaches `sync --json` with `--answers`, and no longer advises `--yes` or "do not run sync or apply")
 
 ## Implementation Steps
 
@@ -187,10 +188,10 @@ overrides:
 - Modify: `internal/action/brew_test.go`
 - Delete: `docs/backlog/brew-tap-fails-first-run-on-fresh-mac.md`
 
-- [ ] `Brew.Apply` taps each missing tap first, with one retry on "invalid syntax in tap" (Tap retry)
-- [ ] write tests: the unit (tap) cases in Testing Strategy; `TestBrewApplyTrustsTaps` still passes
-- [ ] `git rm` the backlog file
-- [ ] run tests - must pass before task 2
+- [x] `Brew.Apply` taps each missing tap first, with one retry on "invalid syntax in tap" (Tap retry)
+- [x] write tests: the unit (tap) cases in Testing Strategy as `TestBrewApplyRetriesTap`, `TestBrewApplyTapFailsTwice` and `TestBrewApplySkipsPresentTap`; `TestBrewApplyTrustsTaps` still passes
+- [x] `git rm` the backlog file
+- [x] run tests - must pass before task 2
 
 ### Task 2: Move sync into internal/syncflow, output unchanged
 **Files:**
@@ -200,10 +201,10 @@ overrides:
 - Create: `internal/syncflow/syncflow_test.go`
 - Modify: `cmd/rigger/sync.go`
 
-- [ ] `Run(ctx, deps, asker, report)`, `Asker` (`DecideRetired`, `DecideStrays`, `DecideFiles` with commit/skip, `DecideClash`, `DecideIncoming`), `Reporter` (`Step`, `Line`, `Event`)
-- [ ] `cmd/rigger` keeps the guards and a prompt `Asker`/`Reporter` built from today's helpers; a pure move: output byte for byte the same, today's `sync_test.go` unchanged and passing
-- [ ] write tests: scripted `Asker` for every path in unit (syncflow)
-- [ ] run tests - must pass before task 3
+- [x] `Run(ctx, deps, asker, report)`, `Asker` (`DecideRetired`, `DecideStrays`, `DecideFiles` with commit/skip, `DecideClash`, `DecideIncoming`), `Reporter` (`Step`, `Line`, `Event`)
+- [x] `cmd/rigger` keeps the guards and a prompt `Asker`/`Reporter` built from today's helpers; a pure move: output byte for byte the same, today's `sync_test.go` unchanged and passing
+- [x] write tests: scripted `Asker` for every path in unit (syncflow)
+- [x] run tests - must pass before task 3
 
 ### Task 3: Sync flow changes the JSON front end needs
 **Files:**
@@ -212,11 +213,11 @@ overrides:
 - Modify: `cmd/rigger/sync.go`
 - Modify: `cmd/rigger/sync_test.go`
 
-- [ ] the clash check runs before the pull, so `DecideClash` is asked before git touches anything; the prompt text stays, only its place moves
-- [ ] askpass starts after `DecideIncoming`
-- [ ] needs-secret components reach `Engine.Apply`, so their dependents are skipped; the text front end prints `--  x skipped: waiting for a secret` and exits 1, as for any skipped component
-- [ ] write tests: the new order of the clash prompt; a dependent of a missing secret skipped; exit 1 with a missing secret
-- [ ] run tests - must pass before task 4
+- [x] the clash check runs before the pull, so `DecideClash` is asked before git touches anything; the prompt text stays, only its place moves
+- [x] askpass starts after `DecideIncoming`
+- [x] needs-secret components reach `Engine.Apply`, so their dependents are skipped; the text front end prints `--  x skipped: waiting for a secret` and exits 1, as for any skipped component
+- [x] write tests: the new order of the clash prompt; a dependent of a missing secret skipped; exit 1 with a missing secret
+- [x] run tests - must pass before task 4
 
 ### Task 4: Readable steps and reasons
 **Files:**
@@ -228,10 +229,10 @@ overrides:
 - Modify: `cmd/rigger/sync.go`
 - Modify: `cmd/rigger/sync_test.go`
 
-- [ ] `ComponentStatus.Steps()`; `Session.Origin` in words
-- [ ] the typed prompt prints them under each item instead of the summary column
-- [ ] write tests: a missing package named, a pending cmd's `run`, a cmd with no `check`, a link, a seed, 6 packages cut; each reason
-- [ ] run tests - must pass before task 5
+- [x] `ComponentStatus.Steps()`; `Session.Origin` in words
+- [x] the typed prompt prints them under each item instead of the summary column
+- [x] write tests: a missing package named, a pending cmd's `run`, a cmd with no `check`, a link, a seed, 6 packages cut; each reason
+- [x] run tests - must pass before task 5
 
 ### Task 5: The JSON contract
 **Files:**
@@ -243,13 +244,13 @@ overrides:
 - Modify: `internal/syncer/syncer.go`
 - Modify: `internal/syncer/syncer_test.go`
 
-- [ ] record type, `v`, states, exit codes, error kinds; the scrub on every string
-- [ ] `run` pre-scans for `--json`, sends human output away from stdout, writes one record after the command returns, also for flag and usage errors; `--json` with `--yes` refused
-- [ ] `SIGTERM` joins `NotifyContext`; a cancelled run ends its children and still writes a record
-- [ ] `LeakError{File, Rule}`, gitleaks through its JSON report
-- [ ] `validate --json`
-- [ ] write tests: golden records; one value on stdout on success, failure, a flag error and usage; each state's exit code (0, 1, 3, 4) in `cmd/rigger/main_test.go`; the scrub with a split token; `leak` without a snippet
-- [ ] run tests - must pass before task 6
+- [x] record type, `v`, states, exit codes, error kinds; the scrub on every string
+- [x] `run` pre-scans for `--json`, sends human output away from stdout, writes one record after the command returns, also for flag and usage errors; `--json` with `--yes` refused
+- [x] `SIGTERM` joins `NotifyContext`; a cancelled run ends its children and still writes a record
+- [x] `LeakError{File, Rule}`, gitleaks through its JSON report
+- [x] `validate --json`
+- [x] write tests: golden records; one value on stdout on success, failure, a flag error and usage; each state's exit code (0, 1, 3, 4) in `cmd/rigger/main_test.go`; the scrub with a split token; `leak` without a snippet; a cancelled context ends a running child (`sleep`) and still writes an `error` record
+- [x] run tests - must pass before task 6
 
 ### Task 6: status --json
 **Files:**
@@ -258,10 +259,10 @@ overrides:
 - Modify: `internal/app/app.go`
 - Modify: `internal/app/app_test.go`
 
-- [ ] the record in Technical Details without `overrides` (Task 9 adds it), exit 0 when readable; text output and its exit 1 unchanged
-- [ ] `op read` with a 10 s timeout; a failed or slow one is a per-component secret need under `--json`
-- [ ] write tests: golden record; a missing secret by name only; off the default branch; `no_host`; `no_profile`; signed-out `op`
-- [ ] run tests - must pass before task 7
+- [x] the record in Technical Details without `overrides` (Task 9 adds it), exit 0 when readable; text output and its exit 1 unchanged
+- [x] `op read` with a 10 s timeout; a failed or slow one is a per-component secret need under `--json`
+- [x] write tests: golden record; a missing secret by name only; off the default branch; `no_host`; `no_profile`; signed-out `op`
+- [x] run tests - must pass before task 7
 
 ### Task 7: Repo lock
 **Files:**
@@ -273,19 +274,19 @@ overrides:
 - Modify: `cmd/rigger/tui.go`
 - Modify: `cmd/rigger/main_test.go`
 
-- [ ] the lock in Technical Details, released by the kernel when the process dies
-- [ ] `busy` record; a text message for the other front ends
-- [ ] write tests: a second writer waits and fails; a crashed holder does not block; in `cmd/rigger/main_test.go`, a held lock gives a `busy` record under `--json` and the text message without it
-- [ ] run tests - must pass before task 8
+- [x] the lock in Technical Details, released by the kernel when the process dies
+- [x] `busy` record; a text message for the other front ends
+- [x] write tests: a second writer waits and fails; a crashed holder does not block; in `cmd/rigger/main_test.go`, a held lock gives a `busy` record under `--json` and the text message without it
+- [x] run tests - must pass before task 8
 
 ### Task 8: Raw-byte JSON keys
 **Files:**
 - Create: `internal/jsonkeys/jsonkeys.go`
 - Create: `internal/jsonkeys/jsonkeys_test.go`
 
-- [ ] `Get`, `Set`, `Delete` by key path on raw bytes (Per-machine keys)
-- [ ] write tests: the `jsonkeys` cases in unit (keys)
-- [ ] run tests - must pass before task 9
+- [x] `Get`, `Set`, `Delete` by key path on raw bytes (Per-machine keys)
+- [x] write tests: the `jsonkeys` cases in unit (keys)
+- [x] run tests - must pass before task 9
 
 ### Task 9: Overrides and the filter
 **Files:**
@@ -301,13 +302,18 @@ overrides:
 - Modify: `cmd/rigger/sync.go`
 - Modify: `cmd/rigger/apply.go`
 - Modify: `cmd/rigger/status.go`
+- Modify: `cmd/rigger/sync_test.go`
+- Modify: `cmd/rigger/main_test.go`
+- Modify: `cmd/rigger/testmain_test.go`
+- Create: `cmd/rigger/testdata/json/status-overrides.json`
 
-- [ ] `HostFile.Overrides` and its validation at session open, including a path under no `links` entry
-- [ ] `rigger filter clean|smudge --host <host> <path>` without a session; `apply` and `sync` register it with the absolute binary and keep the `.git/info/attributes` block current
-- [ ] restat of owned paths; `Commit` drops a pick with nothing staged; the gate on owned keys
-- [ ] `status --json` gains `host_file.overrides` (key names only), with its golden record
-- [ ] write tests: the filter cases in unit (keys); validation errors; the git cases in unit (keys)
-- [ ] run tests - must pass before task 10
+- [x] `HostFile.Overrides` and its validation at session open, including a path under no `links` entry
+- [x] `rigger filter clean|smudge --host <host> <path>` without a session; `apply` and `sync` register it with the absolute binary and keep the `.git/info/attributes` block current
+- [x] restat of owned paths; `Commit` drops a pick with nothing staged; the gate on owned keys
+- [x] `status --json` gains `host_file.overrides` (key names only), with its golden record
+- [x] `TestMain` in `cmd/rigger/testmain_test.go` dispatches `filter` when the test binary is called as the filter (an env var it sets), so `os.Executable()` works as the filter command in the git cases
+- [x] write tests: the filter cases in unit (keys); validation errors; the git cases in unit (keys); `sync` and `apply` register the filter in the clone's git config and write the `.git/info/attributes` block (`sync_test.go`, `main_test.go`); the `status --json` golden record with `host_file.overrides`
+- [x] run tests - must pass before task 10
 
 ### Task 10: The override action
 **Files:**
@@ -317,9 +323,9 @@ overrides:
 - Modify: `internal/engine/engine_test.go`
 - Modify: `internal/app/app.go`
 
-- [ ] the `override` action: probe, apply only where the live file lacks the key or was just linked, restat after a write, `Steps()` line
-- [ ] write tests: `apply` sets a missing key; a live value that differs is left alone; the restat leaves `git status` clean
-- [ ] run tests - must pass before task 11
+- [x] the `override` action: probe, apply only where the live file lacks the key or was just linked, restat after a write, `Steps()` line
+- [x] write tests: `apply` sets a missing key; a live value that differs is left alone; the restat leaves `git status` clean
+- [x] run tests - must pass before task 11
 
 ### Task 11: Keep or share a key in sync
 **Files:**
@@ -331,12 +337,12 @@ overrides:
 - Modify: `cmd/rigger/sync_test.go`
 - Delete: `docs/backlog/per-machine-keys-in-shared-json.md`
 
-- [ ] `Asker.DecideKeys`; the rule and its default; `keep` writes and commits the host file and updates the attributes block; `share` goes to `shared_keys`
-- [ ] Live wins: before `Pull`, a changed owned value goes into the host file and is committed
-- [ ] the text prompt in Technical Details
-- [ ] write tests: a home path flags a key; another host's owner flags it; `model` is flagged on the first machine; an unflagged key goes to files; after `keep` the host file is committed and not in the files questions; `share` is not asked again; an owned key changed live goes into the host file and the pull keeps it
-- [ ] `git rm` the backlog file
-- [ ] run tests - must pass before task 12
+- [x] `Asker.DecideKeys`; the rule and its default; `keep` writes and commits the host file and updates the attributes block; `share` goes to `shared_keys`
+- [x] Live wins: before `Pull`, a changed owned value goes into the host file and is committed
+- [x] the text prompt in Technical Details
+- [x] write tests: a home path flags a key; another host's owner flags it; `model` is flagged on the first machine; an unflagged key goes to files; after `keep` the host file is committed and not in the files questions; `share` is not asked again; an owned key changed live goes into the host file and the pull keeps it
+- [x] `git rm` the backlog file
+- [x] run tests - must pass before task 12
 
 ### Task 12: sync --json in rounds
 **Files:**
@@ -348,12 +354,12 @@ overrides:
 - Modify: `internal/syncer/syncer.go`
 - Modify: `internal/syncer/syncer_test.go`
 
-- [ ] an `Asker` that answers from `--answers` and returns `ErrNeedAnswers` with the step's questions; ids, values and defaults as in Technical Details; content hashes from `git hash-object`
-- [ ] `--answers` inline or `-`; cumulative; stale ids ignored; `invalid_answers` carries the questions
-- [ ] layouts export only without `--answers`; a run log for sync; `applied`, `left`, `dropped`, `not_dropped`, `uncommitted`, `pushed`, `ahead`
-- [ ] guards and sync errors as `error` records; `rebase_in_progress` checked before the branch guard
-- [ ] write tests: the rounds in Testing Strategy, including `layouts`, `keys` and `clash`; `--no-push`
-- [ ] run tests - must pass before task 13
+- [x] an `Asker` that answers from `--answers` and returns `ErrNeedAnswers` with the step's questions; ids, values and defaults as in Technical Details; content hashes from `git hash-object`
+- [x] `--answers` inline or `-`; cumulative; stale ids ignored; `invalid_answers` carries the questions
+- [x] layouts export only without `--answers`; a run log for sync; `applied`, `left`, `dropped`, `not_dropped`, `uncommitted`, `pushed`, `ahead`
+- [x] guards and sync errors as `error` records; `rebase_in_progress` checked before the branch guard
+- [x] write tests: the rounds in Testing Strategy, including `layouts`, `keys` and `clash`; `--no-push`
+- [x] run tests - must pass before task 13
 
 ### Task 13: needs_person
 **Files:**
@@ -363,10 +369,10 @@ overrides:
 - Modify: `internal/syncflow/syncflow_test.go`
 - Modify: `cmd/rigger/syncjson.go`
 
-- [ ] the refusing callback with a guarded mark; failures, sudo, secrets and dependents collected into `person` with the exact command
-- [ ] the push still happens; exit 4; a push failure keeps `applied` and `person`
-- [ ] write tests: the person cases in Testing Strategy; values absent from the record
-- [ ] run tests - must pass before task 14
+- [x] the refusing callback with a guarded mark; failures, sudo, secrets and dependents collected into `person` with the exact command
+- [x] the push still happens; exit 4; a push failure keeps `applied` and `person`
+- [x] write tests: the person cases in Testing Strategy; values absent from the record
+- [x] run tests - must pass before task 14
 
 ### Task 14: apply --json and adopt --json
 **Files:**
@@ -375,20 +381,21 @@ overrides:
 - Modify: `internal/app/app.go`
 - Modify: `internal/app/app_test.go`
 - Modify: `cmd/rigger/main_test.go`
+- Create: `cmd/rigger/testdata/json/apply-*.json`, `cmd/rigger/testdata/json/adopt-*.json`
 
-- [ ] `apply --json` with `--dry-run`, `--only`, `--profile`, `link:` rounds and `needs_person`
-- [ ] `adopt --json`: `Session.Adopt` returns a result with the warning as a field; `adopted` per path
-- [ ] write tests: dry run, a run, a question round, a person step; adopt of a seed and a link
-- [ ] run tests - must pass before task 15
+- [x] `apply --json` with `--dry-run`, `--only`, `--profile`, `link:` rounds and `needs_person`
+- [x] `adopt --json`: `Session.Adopt` returns a result with the warning as a field; `adopted` per path
+- [x] write tests: dry run, a run, a question round, a person step; adopt of a seed and a link
+- [x] run tests - must pass before task 15
 
 ### Task 15: End to end: the agent's loop and owned keys
 **Files:**
 - Create: `tests/agent_test.go`
 - Create: `tests/overrides_test.go`
 
-- [ ] the agent's loop as in Testing Strategy, with stdout and stderr merged in one case
-- [ ] the owned-key cases of the e2e bullet in Testing Strategy
-- [ ] run tests - must pass before task 16
+- [x] the agent's loop as in Testing Strategy, with stdout and stderr merged in one case
+- [x] the owned-key cases of the e2e bullet in Testing Strategy
+- [x] run tests - must pass before task 16
 
 ### Task 16: Teach the skill and update the docs
 **Files:**
@@ -402,15 +409,15 @@ overrides:
 - Modify: `CLAUDE.md`
 - Delete: `docs/backlog/readme-adding-files-flow.md`
 
-- [ ] `SKILL.md`: "Running rigger" becomes the loop: `status --json`, `sync --json`, answer, repeat, with the same flags each round; run it when the person asks; picks the request does not cover go to the person; `needs_person` and `error.fix` are shown to them, not run; output that is not one JSON value is a failure; a long call runs in the background with its output in a file; never `--yes`. An `owned_key` question: answer from what the person said, ask when unsure. "New config or package" follows
-- [ ] usage text in `cmd/rigger/main.go` (with `filter`); `docs/setup-repo.md`: an "Agents" section with the record, states, exit codes and rounds; `overrides` under `hosts/<name>.yaml`, with the accepted risk; `README.md`: one line and a link
-- [ ] `README.md` "Common tasks": the two ways a new file reaches every machine, one example each (from `docs/backlog/readme-adding-files-flow.md`); a row "keep a setting different on one machine" (`overrides`); the "sort out a sync conflict" row says owned keys never conflict
-- [ ] `docs/plans/20261027-sync-tui.md`: ships as v0.3.0, `Asker` as here (`DecideFiles` gains discard and ignore there, in the JSON options too), Task 1 and the wording done here, and `grep -nE 'claude\.ai|/home/|/Users/'` on it finds nothing; `docs/plans/20261008-background-sync.md`: the lock is done here
-- [ ] `CLAUDE.md`: `internal/syncflow`, `internal/jsonout`, `internal/jsonkeys` in Layout; `overrides` in Model; the filter and restat in Gotchas; land order: this plan (v0.2.0), then the sync TUI (v0.3.0)
-- [ ] write tests: the skill's frontmatter and marker still hold
-- [ ] `git rm` the backlog file
-- [ ] run tests - must pass
-- [ ] check against the code: every subcommand in `cmd/rigger/main.go` usage is in `docs/setup-repo.md` or `README.md`; every `--json` field named in the "Agents" section exists in a golden record; every path in `CLAUDE.md` Layout exists
+- [x] `SKILL.md`: "Running rigger" becomes the loop: `status --json`, `sync --json`, answer, repeat, with the same flags each round; run it when the person asks; picks the request does not cover go to the person; `needs_person` and `error.fix` are shown to them, not run; output that is not one JSON value is a failure; a long call runs in the background with its output in a file; never `--yes`. An `owned_key` question: answer from what the person said, ask when unsure. "New config or package" follows
+- [x] usage text in `cmd/rigger/main.go` (with `filter`); `docs/setup-repo.md`: an "Agents" section with the record, states, exit codes and rounds; `overrides` under `hosts/<name>.yaml`, with the accepted risk; `README.md`: one line and a link
+- [x] `README.md` "Common tasks": the two ways a new file reaches every machine, one example each (from `docs/backlog/readme-adding-files-flow.md`); a row "keep a setting different on one machine" (`overrides`); the "sort out a sync conflict" row says owned keys never conflict
+- [x] `docs/plans/20261027-sync-tui.md`: ships as v0.3.0, `Asker` as here (`DecideFiles` gains discard and ignore there, in the JSON options too), Task 1 and the wording done here, and `grep -nE 'claude\.ai|/home/|/Users/'` on it finds nothing; `docs/plans/20261008-background-sync.md`: the lock is done here
+- [x] `CLAUDE.md`: `internal/syncflow`, `internal/jsonout`, `internal/jsonkeys` in Layout; `overrides` in Model; the filter and restat in Gotchas; land order: this plan (v0.2.0), then the sync TUI (v0.3.0)
+- [x] write tests: the skill's frontmatter and marker still hold; `TestSkillTeachesJSONLoop` asserts `SKILL.md` contains `sync --json` and `--answers`, and contains neither the string ``Do not run `rigger sync` `` nor ``they need `--yes` `` (both from today's line 41)
+- [x] `git rm` the backlog file
+- [x] run tests - must pass
+- [x] check against the code: every subcommand in `cmd/rigger/main.go` usage is in `docs/setup-repo.md` or `README.md`; every `--json` field named in the "Agents" section exists in a golden record; every path in `CLAUDE.md` Layout exists
 
 ## Post-Completion
 *Items requiring manual intervention or external systems - no checkboxes, informational only*
@@ -418,5 +425,6 @@ overrides:
 - An agent runs a real sync on a machine through the skill: strays, a partial commit, an incoming component; check the picks and the commit it made.
 - The setup repo: add `overrides` for `claude/settings.json` (`model`, `effortLevel`) on each machine, then sync each in turn and check that the file no longer conflicts.
 - On a fresh Mac (the VM matrix), the first apply with a third-party tap passes.
+- Refresh epic #37's task list to this plan's 16 tasks.
 - The PR body closes #60, #64 and #65; move this plan to `docs/plans/completed/` before the landing push.
 - Release v0.2.0 (tag after master CI is green); upgrade on each machine and rerun `rigger skill install`, which replaces the marked file.

@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -35,6 +37,22 @@ func open(t *testing.T, manifestYAML string) *Session {
 	s, err := Open(Options{Repo: repo, Host: "box", Home: home})
 	require.NoError(t, err)
 	return s
+}
+
+func TestOpenValidatesOverrideLinkAndTrackedPath(t *testing.T) {
+	manifestYAML := "version: 1\ncomponents:\n  - id: cfg\n    group: g\n    links: [{src: claude, dst: ~/.claude}]\n"
+	repo := testutil.Tree(t, map[string]string{"manifest.yaml": manifestYAML, "claude/settings.json": "{}\n", "hosts/box.yaml": "profile: x\noverrides:\n  claude/settings.json:\n    model: opus\n"})
+	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"commit", "-qm", "init"}} {
+		require.NoError(t, exec.Command("git", append([]string{"-C", repo}, args...)...).Run())
+	}
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	_, err := Open(Options{Repo: repo, Host: "box", Home: home})
+	require.NoError(t, err)
+	bad := strings.ReplaceAll("profile: x\\noverrides:\\n  other.json:\\n    model: opus\\n", "\\n", "\n")
+	require.NoError(t, os.WriteFile(state.HostPath(repo, "box"), []byte(bad), 0o644))
+	_, err = Open(Options{Repo: repo, Host: "box", Home: home})
+	require.ErrorContains(t, err, "invalid_overrides")
 }
 
 // reopen loads the same repo again (as another run, or another machine after a pull).
@@ -200,6 +218,42 @@ func TestHostVarsRefused(t *testing.T) {
 	require.ErrorContains(t, err, "hosts/box.yaml: vars: variable \"CODE\"")
 }
 
+func TestPrepareJSONStatusMarksFailedOpReferenceMissing(t *testing.T) {
+	repo := testutil.Tree(t, map[string]string{
+		"manifest.yaml": `version: 1
+profiles:
+  laptop: {components: [private]}
+components:
+  - id: private
+    title: Private config
+    group: system
+    seeds:
+      - src: private.template
+        dst: ~/.private-config
+        secrets: [TOKEN]
+`,
+		"private.template": "token=${TOKEN}\n",
+	})
+	home := t.TempDir()
+	config := filepath.Join(home, ".config")
+	t.Setenv("XDG_CONFIG_HOME", config)
+	testutil.WriteFile(t, filepath.Join(config, "rigger", "secrets.env"), "TOKEN=op://vault/item/token\n")
+	bin := filepath.Join(home, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0o755))
+	testutil.WriteFile(t, filepath.Join(bin, "op"), "#!/bin/sh\nexit 1\n")
+	require.NoError(t, os.Chmod(filepath.Join(bin, "op"), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	s, err := Open(Options{Repo: repo, Host: "box", Home: home})
+	require.NoError(t, err)
+	sel, err := s.Select("laptop", nil)
+	require.NoError(t, err)
+	s.PrepareJSONStatus(context.Background(), sel)
+	_, statuses, err := s.Plan(context.Background(), sel)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"TOKEN"}, s.MissingSecrets(statuses))
+	assert.Equal(t, "needs-secret", string(statuses[0].State))
+}
+
 func TestAdoptMessageUsesExpandedTarget(t *testing.T) {
 	repo := testutil.Tree(t, map[string]string{
 		"manifest.yaml": `version: 1
@@ -217,9 +271,11 @@ components:
 	require.NoError(t, err)
 	target := filepath.Join(home, "code", "x")
 	testutil.WriteFile(t, target, "live")
-	msg, err := s.Adopt(context.Background(), "~/code/x")
+	result, err := s.Adopt(context.Background(), "~/code/x")
 	require.NoError(t, err)
-	assert.Contains(t, msg, "~/code/x copied into")
+	assert.Contains(t, result.Message, "~/code/x copied into")
+	assert.Equal(t, "link", result.Kind)
+	assert.Empty(t, result.Warning)
 }
 
 func TestSetHostRejectsMergedDstCollision(t *testing.T) {
@@ -292,8 +348,8 @@ func TestOrigin(t *testing.T) {
 	require.NoError(t, err)
 	res, err := s.Manifest.Resolve(s.Platform, sel.Picked)
 	require.NoError(t, err)
-	assert.Equal(t, "in profile laptop", s.Origin(sel, res, "a"))
-	assert.Equal(t, "added in hosts/box.yaml", s.Origin(sel, res, "c"))
+	assert.Equal(t, "in profile laptop, which this machine uses", s.Origin(sel, res, "a"))
+	assert.Equal(t, "added to this machine in hosts/box.yaml", s.Origin(sel, res, "c"))
 	assert.Equal(t, "needed by b", s.Origin(sel, res, "lib"))
 }
 

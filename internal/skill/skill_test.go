@@ -15,6 +15,14 @@ func TestEmbeddedSkillFrontmatterAndMarker(t *testing.T) {
 	assert.Contains(t, string(data), "\n"+Marker+"\n")
 }
 
+func TestSkillTeachesJSONLoop(t *testing.T) {
+	contents := string(data)
+	assert.Contains(t, contents, "sync --json")
+	assert.Contains(t, contents, "--answers")
+	assert.NotContains(t, contents, "Do not run `rigger sync`")
+	assert.NotContains(t, contents, "they need `--yes`")
+}
+
 func TestPaths(t *testing.T) {
 	home := t.TempDir()
 	assert.Equal(t, []string{

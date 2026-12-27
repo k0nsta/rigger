@@ -59,7 +59,7 @@ auto_commit:              # exact paths or dir/ prefixes, relative to the repo
 
 ### State
 - `~/.local/state/rigger/background.yaml` (separate from `state.yaml`): `last_run`, `last_result` (one line), `notified_hash`, `fetch_failures`, `blocked_paths`, `last_push`.
-- Repo lock `~/.local/state/rigger/<repo-hash>.lock` with `syscall.Flock`: background uses `LOCK_NB` (skip the tick if busy); foreground writers (TUI, `apply`, `sync`, `adopt`) wait up to 10 s and say "a background sync is running". Released by the kernel when the process dies.
+- Repo lock `~/.local/state/rigger/<repo-hash>.lock` with `syscall.Flock`: foreground writers (TUI, `apply`, `sync`, `adopt`) wait up to 10 s. The foreground lock is implemented in `docs/plans/20261030-agentic-first.md`; background use of `LOCK_NB` (skip the tick if busy) remains in scope here. Released by the kernel when the process dies.
 
 ### Git and credentials
 - Every git call: `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0` for status; ssh via the user's `core.sshCommand` when set, else `ssh`, plus `-o BatchMode=yes -o ConnectTimeout=10`.
@@ -106,7 +106,7 @@ auto_commit:              # exact paths or dir/ prefixes, relative to the repo
 - Create: `internal/background/lock.go`, `internal/background/state.go` + tests
 - Modify: `internal/state/state.go` (`HostFile.AutoCommit`), `internal/app/app.go` (`Save` carries it), `internal/app/app_test.go`
 
-- [ ] flock lock (non-blocking for background, 10 s wait for foreground)
+- [x] foreground flock lock with a 10 s wait; implemented in `docs/plans/20261030-agentic-first.md`. Background non-blocking use remains for this plan's runner.
 - [ ] `background.yaml` read/write
 - [ ] `AutoCommit` field + carry-over in `Save`
 - [ ] tests: lock contention and release on exit, state round-trip, Save keeps auto_commit

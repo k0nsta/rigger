@@ -376,6 +376,33 @@ func (b Brew) Apply(ctx context.Context, r Runner, p BrewProbe, onLine func(stri
 	if len(p.Missing) == 0 {
 		return nil
 	}
+	installedTaps := map[string]bool{}
+	for _, pkg := range p.Installed {
+		if pkg.Kind == KindTap {
+			installedTaps[pkg.Name] = true
+		}
+	}
+	for _, pkg := range p.Missing {
+		if pkg.Kind != KindTap || installedTaps[pkg.Name] {
+			continue
+		}
+		cmd := sh.Cmd{Path: "brew", Args: []string{"tap", pkg.Name}}
+		if onLine != nil {
+			onLine(cmd.String())
+		}
+		res, err := r.Run(ctx, cmd)
+		if err != nil {
+			return err
+		}
+		if res.Code != 0 && strings.Contains(res.Output, "invalid syntax in tap") {
+			if onLine != nil {
+				onLine(cmd.String())
+			}
+			if _, err := r.Run(ctx, cmd); err != nil {
+				return err
+			}
+		}
+	}
 	if taps := b.taps(p); len(taps) > 0 {
 		// Homebrew 7 refuses third-party taps until trusted; listing one in the Brewfile is
 		// the consent. Older brew has no `trust`: the call fails and bundle runs as before.

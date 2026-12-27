@@ -108,6 +108,8 @@ rigger validate        # check a setup repo from anywhere (use it in the repo's 
 rigger skill install   # teach Claude Code and Codex how to change your setup repo
 ```
 
+Agent instructions for the `--json` sync loop are in [the setup repo guide](docs/setup-repo.md#agents).
+
 | Flag | Does |
 |---|---|
 | `--repo DIR` | use this setup repo (or `$RIGGER_REPO`) instead of the remembered one |
@@ -119,12 +121,14 @@ rigger skill install   # teach Claude Code and Codex how to change your setup re
 
 | I want to… | Do this |
 |---|---|
+| get a new file to every machine | If `~/.claude` is already linked as a whole, create `~/.claude/settings.json`, then `rigger sync` commits and pushes it; the other machines receive it on their next sync. For a new location such as `~/.config/git/ignore`, copy it into the repo, add a component `links:` entry and include that component in the profiles or host `add:` lists that need it, run `rigger validate .`, then `rigger sync`; each other machine runs sync to apply it. No manual `git add` is needed. |
 | share an app I installed by hand | `rigger sync`; it lists the app and asks which Brewfile it goes to, or to ignore it here |
 | remove an app from this machine | `rigger`, untick it, `c`, `enter`, then `rigger sync`; uninstall it yourself (rigger never does). Removing it by hand alone does not stick: sync offers it again |
 | stop getting something another machine added | in `rigger sync`, type `-N` for that component |
 | track a new config file | copy it into the repo, add a `links` entry to `manifest.yaml`, `rigger apply` |
+| keep a setting different on one machine | Add its JSON path and key/value under `overrides:` in `hosts/<name>.yaml`; rigger's git filter keeps that value local while other keys sync. See [per-machine overrides](docs/setup-repo.md#per-machine-json-overrides). |
 | fix a config that stopped syncing | an editor or `sed -i` replaced the link with a file: `rigger adopt <path>` |
-| sort out a sync conflict | rigger aborts the pull and prints the git commands to resolve it; then `rigger sync` again |
+| sort out a sync conflict | Owned JSON keys never conflict between machines. For other files, rigger aborts the pull and prints the git commands to resolve it; then `rigger sync` again |
 | move the setup repo | when the old checkout is gone, run rigger once from the new directory; it relinks without backups |
 | stop using rigger | replace each link with a copy of its file: `cp -L ~/.zshrc ~/.zshrc.tmp && mv ~/.zshrc.tmp ~/.zshrc` |
 

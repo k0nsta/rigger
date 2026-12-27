@@ -129,6 +129,19 @@ vars:
   CODE: ~/code              # override a manifest default for this machine
 ```
 
+### Per-machine JSON overrides
+
+Use `overrides:` to keep selected keys in a tracked JSON file different on one machine. For example,
+the host file can own `model` in `claude/settings.json`; rigger writes that value locally and its git
+clean/smudge filter leaves the shared value in commits and on other machines. `rigger status --json`
+reports the owned key names. The filter is configured in this clone's git config and attributes, so
+the per-machine value is protected during normal git operations. Accepted risk: a commit made outside
+rigger while the filter binary is missing can include this machine's value.
+
+Overrides require a tracked `.json` file under a component link. Keys use dot-separated paths, with
+`\.` for a literal dot in a key. Values must be YAML values that map to JSON. See [the full
+override behavior](plans/20261030-agentic-first.md#per-machine-keys).
+
 If a pulled manifest or host change moves a variable-expanded destination, rigger applies the
 resource at its new path. It leaves the old path in place; rigger never removes old destinations.
 
@@ -152,6 +165,29 @@ The command writes `SKILL.md` to `~/.claude/skills/rigger/` and `~/.agents/skill
 Rigger marks its file with `<!-- rigger: skill -->`. It updates a marked file on a later install. If either destination already contains an unmarked file, installation stops without changing either file; use `rigger skill install --force` to replace it.
 
 When rigger finds a `manifest.yaml` in the current directory or a parent, it uses that checkout only if no remembered setup repo is available. If the remembered repo still exists, rigger keeps using it and reports that the current directory is another checkout. Pass `--repo DIR` or set `$RIGGER_REPO` to choose a different repo explicitly. If the remembered checkout is gone, running rigger from the moved repo's new location makes it the remembered repo.
+
+### Agents
+
+For example: `{"v":1,"command":"status","state":"done"}`. These `v`, `command` and `state`
+fields are shown in the [status golden record](../cmd/rigger/testdata/json/status.json). A status
+record describes this host, repo, selection and component state; use it before making sync decisions.
+Run `rigger sync --json`
+repeatedly until it reaches a final state. A `needs_answers` result means call it again with cumulative
+`--answers` (and the same `--repo`, `--host`, and other flags each time); the process exits between
+rounds. Options include `commit` or `skip` for changed files, `keep` or `share` for an owned key, and
+the choices shown by each question. Answer only what the person's request covers. When unsure about an
+owned key, ask the person.
+
+States and exit codes: `done` (0) means the requested work finished; `error` (1) means the command
+failed; `needs_answers` (3) means another answered round is needed; `needs_person` (4) means a person
+must handle remaining work. An error may provide a suggested command. Show every `needs_person` item
+and any suggested fix to the person; do not run them. Accept output only if stdout is exactly one JSON
+value; anything else is a failed call. For a long-running call, capture stdout and stderr to files
+while it runs in the background, then read the output. Never use `--yes` for the agent loop.
+
+The CLI also provides `rigger filter clean|smudge` for the per-host JSON git filter and `rigger
+version` to print the installed version. `askpass` is an internal callback used by rigger and
+Homebrew; it is not a setup-repo workflow command.
 
 ## Taking local edits back
 

@@ -159,6 +159,12 @@ func (e *Engine) applyAction(ctx context.Context, a ActionStatus, d Decisions, o
 	case KindCmd:
 		onLine("$ " + a.cmd.Run)
 		return a.cmd.Apply(ctx, e.Runner, e.Secrets, onLine)
+	case KindOverride:
+		if d.Leave[a.overrideLinkKey] {
+			return nil
+		}
+		onLine("set missing keys in " + a.Target)
+		return a.override.Apply(ctx, e.Runner, a.overProbe)
 	default:
 		return fmt.Errorf("unknown action kind %q", a.Kind)
 	}
