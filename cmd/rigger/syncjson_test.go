@@ -150,6 +150,49 @@ func TestSyncJSONPushLeavesNothingAhead(t *testing.T) {
 	assert.Equal(t, float64(0), record["ahead"], "a pushed commit is no longer ahead")
 }
 
+func TestSyncJSONErrorsNameTheirKindAndFix(t *testing.T) {
+	failure := func(t *testing.T, repo string) map[string]any {
+		t.Helper()
+		c, _ := newCLI(t, false)
+		record := runSyncJSON(t, c, "status", "--repo", repo, "--host", "box")
+		if record["state"] == "done" {
+			record = runSyncJSON(t, c, "sync", "--repo", repo, "--host", "box", "--no-push")
+		}
+		require.Equal(t, "error", record["state"], "%#v", record)
+		return record["error"].(map[string]any)
+	}
+	t.Run("off the default branch", func(t *testing.T) {
+		repo, _ := syncRepo(t)
+		gitT(t, repo, "remote", "set-head", "origin", "main")
+		gitT(t, repo, "switch", "-qc", "feature")
+		got := failure(t, repo)
+		assert.Equal(t, "off_default_branch", got["kind"])
+		require.Len(t, got["fix"], 1)
+		assert.Regexp(t, `^git -C \S+ switch main$`, got["fix"].([]any)[0])
+	})
+	t.Run("invalid overrides", func(t *testing.T) {
+		repo, _ := syncRepo(t)
+		hostFile := filepath.Join(repo, "hosts", "box.yaml")
+		testutil.WriteFile(t, hostFile, testutil.ReadFile(t, hostFile)+"overrides:\n  nowhere.json:\n    model: opus\n")
+		assert.Equal(t, "invalid_overrides", failure(t, repo)["kind"])
+	})
+	t.Run("conflict", func(t *testing.T) {
+		repo, remote := syncRepo(t)
+		other := filepath.Join(t.TempDir(), "other")
+		gitT(t, "", "clone", "-q", remote, other)
+		for dir, text := range map[string]string{repo: "# local\n", other: "# remote\n"} {
+			testutil.WriteFile(t, filepath.Join(dir, "zsh", ".zshrc"), text)
+			gitT(t, dir, "-c", "user.name=o", "-c", "user.email=o@o", "commit", "-qam", "edit")
+		}
+		gitT(t, other, "push", "-q", "origin", "main")
+		got := failure(t, repo)
+		assert.Equal(t, "conflict", got["kind"])
+		assert.Equal(t, []any{"zsh/.zshrc"}, got["files"])
+		require.Len(t, got["fix"], 4)
+		assert.NotContains(t, got["fix"].([]any)[0], "<repo>")
+	})
+}
+
 func TestSyncJSONKeysRound(t *testing.T) {
 	repo, _ := syncRepo(t)
 	manifestPath := filepath.Join(repo, "manifest.yaml")

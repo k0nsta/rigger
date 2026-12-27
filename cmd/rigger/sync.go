@@ -19,6 +19,7 @@ import (
 	"github.com/k0nsta/rigger/internal/app"
 	"github.com/k0nsta/rigger/internal/engine"
 	"github.com/k0nsta/rigger/internal/jsonkeys"
+	"github.com/k0nsta/rigger/internal/jsonout"
 	"github.com/k0nsta/rigger/internal/manifest"
 	"github.com/k0nsta/rigger/internal/repo"
 	"github.com/k0nsta/rigger/internal/sh"
@@ -54,7 +55,7 @@ func (c *cli) sync(ctx context.Context, args []string) error {
 	defer func() { _ = lock.Close() }()
 	c.noteElsewhere(s)
 	if s.HostFile == nil {
-		return fmt.Errorf("hosts/%s.yaml does not exist yet: run rigger (or rigger apply) on this machine first", s.Host)
+		return fmt.Errorf("hosts/%s.yaml %w: run rigger (or rigger apply) on this machine first", s.Host, app.ErrNoHost)
 	}
 	if rebaseInProgress(ctx, s.Exec, s.Repo) {
 		return syncer.ErrRebaseInProgress
@@ -87,7 +88,11 @@ func (c *cli) sync(ctx context.Context, args []string) error {
 	// sync commits and pushes the checkout's branch: a session working on a feature branch
 	// in the live checkout must not get this machine's changes mixed into it
 	if head, err := repo.ReadHead(ctx, s.Exec, s.Repo); err == nil && head.OffDefault() {
-		return fmt.Errorf("%s, and sync would commit to it.\n%s", head.Problem(), head.Fix(s.Home))
+		return &fixableError{
+			kind: jsonout.KindOffDefaultBranch,
+			fix:  []string{fmt.Sprintf("git -C %s switch %s", sh.Tilde(s.Home, head.Dir), head.Default)},
+			err:  fmt.Errorf("%s, and sync would commit to it.\n%s", head.Problem(), head.Fix(s.Home)),
+		}
 	}
 	sy := &syncer.Syncer{Repo: s.Repo, Runner: s.Exec, Overrides: s.HostFile.Overrides}
 	binary, err := os.Executable()
@@ -540,7 +545,12 @@ func (d *syncDependencies) Pull(ctx context.Context, _ syncflow.Asker) error {
 	}
 	err := d.syncer.Pull(ctx)
 	if errors.Is(err, syncer.ErrConflict) {
-		return fmt.Errorf("%w\nresolve it by hand:\n%s", err, conflictFix(sh.Tilde(d.session.Home, d.session.Repo)))
+		dir := sh.Tilde(d.session.Home, d.session.Repo)
+		return &fixableError{
+			kind: jsonout.KindConflict,
+			fix:  []string{"git -C " + dir + " pull --rebase", "git -C " + dir + " add <file>", "git -C " + dir + " rebase --continue", "rigger sync"},
+			err:  fmt.Errorf("%w\nresolve it by hand:\n%s", err, conflictFix(dir)),
+		}
 	}
 	if errors.Is(err, syncer.ErrUncommitted) {
 		return fmt.Errorf("%w\n  run rigger sync again and either pick them to commit your edit, or drop your edit when it asks", err)

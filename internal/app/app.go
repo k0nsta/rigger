@@ -125,7 +125,7 @@ func (s *Session) validateOverrides() error {
 	for path, keys := range s.HostFile.Overrides {
 		clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(path)))
 		if path == "" || clean != path || filepath.IsAbs(path) || clean == ".." || strings.HasPrefix(clean, "../") || !strings.HasSuffix(clean, ".json") {
-			return fmt.Errorf("invalid_overrides: hosts/%s.yaml: invalid path %q", s.Host, path)
+			return fmt.Errorf("%w: hosts/%s.yaml: invalid path %q", ErrInvalidOverrides, s.Host, path)
 		}
 		linked := false
 		for _, component := range s.Manifest.Components {
@@ -137,19 +137,19 @@ func (s *Session) validateOverrides() error {
 			}
 		}
 		if !linked {
-			return fmt.Errorf("invalid_overrides: hosts/%s.yaml: %s is not under a links entry", s.Host, path)
+			return fmt.Errorf("%w: hosts/%s.yaml: %s is not under a links entry", ErrInvalidOverrides, s.Host, path)
 		}
 		res, err := s.Exec.Run(context.Background(), sh.Cmd{Path: "git", Args: []string{"-C", s.Repo, "ls-files", "--error-unmatch", "--", path}})
 		if err != nil || res.Code != 0 {
-			return fmt.Errorf("invalid_overrides: hosts/%s.yaml: %s is not tracked", s.Host, path)
+			return fmt.Errorf("%w: hosts/%s.yaml: %s is not tracked", ErrInvalidOverrides, s.Host, path)
 		}
 		for key, value := range keys {
 			if _, _, err := jsonkeys.Get([]byte("{}"), key); err != nil {
-				return fmt.Errorf("invalid_overrides: hosts/%s.yaml: %s key %q: %w", s.Host, path, key, err)
+				return fmt.Errorf("%w: hosts/%s.yaml: %s key %q: %w", ErrInvalidOverrides, s.Host, path, key, err)
 			}
 			encoded, err := json.Marshal(value)
 			if err != nil || !json.Valid(encoded) {
-				return fmt.Errorf("invalid_overrides: hosts/%s.yaml: %s key %q is not a JSON value", s.Host, path, key)
+				return fmt.Errorf("%w: hosts/%s.yaml: %s key %q is not a JSON value", ErrInvalidOverrides, s.Host, path, key)
 			}
 		}
 	}
@@ -306,6 +306,12 @@ type Selection struct {
 	// OneOff is an --only run on a host that already has a selection: Save keeps the host file.
 	OneOff bool
 }
+
+// ErrInvalidOverrides means the host file overrides a JSON key rigger cannot keep per machine.
+var ErrInvalidOverrides = errors.New("invalid_overrides")
+
+// ErrNoHost means this machine has no hosts/<name>.yaml.
+var ErrNoHost = errors.New("does not exist yet")
 
 // ErrNoProfile means neither a profile, --only, nor a host file says what to install.
 var ErrNoProfile = errors.New("no selection for this host yet: pass --profile")
@@ -483,7 +489,7 @@ func (s *Session) Origin(sel Selection, res manifest.Resolution, id string) stri
 func (s *Session) DropFromHost(id string) error {
 	hf := s.HostFile
 	if hf == nil {
-		return fmt.Errorf("hosts/%s.yaml does not exist yet", s.Host)
+		return fmt.Errorf("hosts/%s.yaml %w", s.Host, ErrNoHost)
 	}
 	isID := func(c string) bool { return c == id }
 	next := *hf

@@ -193,6 +193,17 @@ func (c *cli) rememberSecrets(s *app.Session) {
 	}
 }
 
+// fixableError carries the JSON error kind and the commands a person can run to fix it.
+type fixableError struct {
+	kind string
+	fix  []string
+	err  error
+}
+
+func (e *fixableError) Error() string { return e.err.Error() }
+
+func (e *fixableError) Unwrap() error { return e.err }
+
 func jsonError(err error) *jsonout.ErrorRecord {
 	kind := "other"
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -213,9 +224,9 @@ func jsonError(err error) *jsonout.ErrorRecord {
 		kind = "leak"
 	case strings.Contains(err.Error(), "no answer from the remote"):
 		kind = "no_answer"
-	case strings.Contains(err.Error(), "off the default branch"):
-		kind = "off_default_branch"
-	case strings.Contains(err.Error(), "hosts/") && strings.Contains(err.Error(), "does not exist"):
+	case errors.Is(err, app.ErrInvalidOverrides):
+		kind = jsonout.KindInvalidOverrides
+	case errors.Is(err, app.ErrNoHost):
 		kind = "no_host"
 	case strings.Contains(err.Error(), "usage:") || strings.HasPrefix(err.Error(), "unknown command") || strings.Contains(err.Error(), "flag provided but not defined"):
 		kind = "usage"
@@ -224,7 +235,10 @@ func jsonError(err error) *jsonout.ErrorRecord {
 	var conflict *syncer.ConflictError
 	if errors.As(err, &conflict) {
 		detail.Files = conflict.Files
-		detail.Fix = []string{"git -C <repo> pull --rebase"}
+	}
+	var fixable *fixableError
+	if errors.As(err, &fixable) {
+		detail.Kind, detail.Fix = fixable.kind, fixable.fix
 	}
 	var uncommitted *syncer.UncommittedError
 	if errors.As(err, &uncommitted) {

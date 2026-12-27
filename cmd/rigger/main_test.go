@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -420,7 +421,7 @@ components: []
 }
 
 func TestStatusJSONErrorKinds(t *testing.T) {
-	assert.Equal(t, "no_host", jsonError(errors.New("hosts/box.yaml does not exist yet")).Kind)
+	assert.Equal(t, "no_host", jsonError(fmt.Errorf("hosts/box.yaml %w", app.ErrNoHost)).Kind)
 	assert.Equal(t, "no_profile", jsonError(app.ErrNoProfile).Kind)
 	assert.Equal(t, "other", jsonError(errors.New("invalid profile in manifest")).Kind)
 	// An omitted profile in a repo with multiple profiles is a readable JSON error record.
