@@ -105,14 +105,14 @@ func (c *cli) apply(ctx context.Context, args []string) error {
 	if dryRun {
 		fmt.Fprintf(c.out, "\ndry run: %d component(s) would change\n", pending)
 		if c.jsonMode {
-			c.jsonData = applyJSONData(s, sel, statuses, true, pending, nil, nil)
+			c.jsonData = applyJSONData(s, sel, statuses, true, pending, nil, nil, nil)
 		}
 		return nil
 	}
 	if pending == 0 {
 		fmt.Fprintln(c.out, "\nnothing to do")
 		if c.jsonMode {
-			c.jsonData = applyJSONData(s, sel, statuses, false, 0, []string{}, nil)
+			c.jsonData = applyJSONData(s, sel, statuses, false, 0, []string{}, []string{}, nil)
 		}
 		return s.Save(sel)
 	}
@@ -178,12 +178,16 @@ func (c *cli) apply(ctx context.Context, args []string) error {
 	if c.jsonMode {
 		tracker.items = collectPerson(statuses, outcomes, tracker)
 		applied := make([]string, 0, len(outcomes))
+		left := []string{}
 		for _, outcome := range outcomes {
-			if outcome.Kind == engine.Done {
+			switch outcome.Kind {
+			case engine.Done:
 				applied = append(applied, outcome.Component)
+			case engine.Skipped:
+				left = append(left, outcome.Component)
 			}
 		}
-		c.jsonData = applyJSONData(s, sel, statuses, false, pending, applied, tracker.items)
+		c.jsonData = applyJSONData(s, sel, statuses, false, pending, applied, left, tracker.items)
 		if len(tracker.items) > 0 && ctx.Err() == nil {
 			return syncflow.PersonRequired{}
 		}
@@ -207,7 +211,7 @@ func (c *cli) apply(ctx context.Context, args []string) error {
 	return nil
 }
 
-func applyJSONData(s *app.Session, sel app.Selection, statuses []engine.ComponentStatus, dryRun bool, pending int, applied []string, person []syncflow.PersonItem) map[string]any {
+func applyJSONData(s *app.Session, sel app.Selection, statuses []engine.ComponentStatus, dryRun bool, pending int, applied, left []string, person []syncflow.PersonItem) map[string]any {
 	components := make([]map[string]any, 0, len(statuses))
 	for _, cs := range statuses {
 		components = append(components, map[string]any{
@@ -219,6 +223,9 @@ func applyJSONData(s *app.Session, sel app.Selection, statuses []engine.Componen
 		"host": s.Host, "platform": s.Platform, "profile": sel.Profile,
 		"dry_run": dryRun, "pending": pending, "components": components,
 		"applied": jsonStrings(applied),
+	}
+	if !dryRun {
+		data["left"] = jsonStrings(left)
 	}
 	if len(person) > 0 {
 		data["person"] = person

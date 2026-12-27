@@ -934,3 +934,51 @@ func TestMissingSecretsSaysWhere(t *testing.T) {
 		"  add each to ~/.config/rigger/secrets.env as KEY=value (if you use 1Password, KEY=op://vault/item/field also works)\n", got)
 	assert.Contains(t, missingSecrets("/home/u", []string{"A"}, ""), "\nmissing secrets: A\n")
 }
+
+func TestSyncJSONNamesMissingHostFile(t *testing.T) {
+	c, _ := newCLI(t, false)
+	repoDir := filepath.Join(c.home, "setup")
+	// two profiles, so no profile is picked for the machine and the selection fails too
+	testutil.WriteFile(t, filepath.Join(repoDir, "manifest.yaml"), "version: 1\nprofiles:\n  laptop:\n    components: []\n  server:\n    components: []\ncomponents: []\n")
+	var stdout bytes.Buffer
+	c.out, c.err = &stdout, io.Discard
+	err := c.run(context.Background(), []string{"sync", "--repo", repoDir, "--host", "box", "--json"})
+	assertJSONExit(t, err, 1)
+	var record map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &record))
+	errRecord := record["error"].(map[string]any)
+	assert.Equal(t, "no_host", errRecord["kind"])
+	assert.Contains(t, errRecord["message"], "hosts/box.yaml")
+	assert.NotContains(t, errRecord["message"], "--profile")
+}
+
+func TestJSONScrubsTokenInCommandRecords(t *testing.T) {
+	token := "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"
+	c, _ := newCLI(t, false)
+	repoDir := filepath.Join(c.home, "setup")
+	testutil.WriteFile(t, filepath.Join(repoDir, "manifest.yaml"), `version: 1
+profiles:
+  laptop: {components: [tool]}
+components:
+  - id: tool
+    title: Tool
+    group: system
+    cmds: [{run: "tool login --token `+token+`", check: "false"}]
+`)
+	for _, args := range [][]string{
+		{"apply", "--dry-run", "--repo", repoDir, "--host", "box", "--profile", "laptop", "--json"},
+		{"status", "--repo", repoDir, "--host", "box", "--profile", "laptop", "--json"},
+	} {
+		t.Run(args[0], func(t *testing.T) {
+			var stdout bytes.Buffer
+			c.out, c.err = &stdout, io.Discard
+			assertJSONExit(t, c.run(context.Background(), args), 0)
+			var record map[string]any
+			require.NoError(t, json.Unmarshal(stdout.Bytes(), &record))
+			steps := fmt.Sprint(record["components"])
+			assert.Contains(t, steps, "tool login", "the cmd's step is in the record")
+			assert.NotContains(t, stdout.String(), token[4:])
+			assert.Contains(t, stdout.String(), "[REDACTED]")
+		})
+	}
+}
