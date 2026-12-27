@@ -42,7 +42,7 @@ func open(t *testing.T, manifestYAML string) *Session {
 func TestOpenValidatesOverrideLinkAndTrackedPath(t *testing.T) {
 	manifestYAML := "version: 1\ncomponents:\n  - id: cfg\n    group: g\n    links: [{src: claude, dst: ~/.claude}]\n"
 	repo := testutil.Tree(t, map[string]string{"manifest.yaml": manifestYAML, "claude/settings.json": "{}\n", "hosts/box.yaml": "profile: x\noverrides:\n  claude/settings.json:\n    model: opus\n"})
-	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"commit", "-qm", "init"}} {
+	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"-c", "user.name=box", "-c", "user.email=box@example.com", "commit", "-qm", "init"}} {
 		require.NoError(t, exec.Command("git", append([]string{"-C", repo}, args...)...).Run())
 	}
 	home := t.TempDir()
