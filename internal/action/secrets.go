@@ -68,6 +68,24 @@ func (s *Secrets) Has(key string) bool {
 	return ok && v != ""
 }
 
+// Values returns configured and resolved secret values for output redaction.
+func (s *Secrets) Values() []string {
+	out := make([]string, 0, len(s.values)+len(s.resolved))
+	for _, value := range s.values {
+		out = append(out, value)
+	}
+	for _, value := range s.resolved {
+		out = append(out, value)
+	}
+	return out
+}
+
+// Unset marks a configured secret unavailable for this run.
+func (s *Secrets) Unset(key string) {
+	delete(s.values, key)
+	delete(s.resolved, key)
+}
+
 // Missing returns the keys from want that are not set, sorted.
 func (s *Secrets) Missing(want []string) []string {
 	var out []string

@@ -3,17 +3,23 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/k0nsta/rigger/internal/app"
+	"github.com/k0nsta/rigger/internal/jsonout"
 	"github.com/k0nsta/rigger/internal/repo"
 	"github.com/k0nsta/rigger/internal/skill"
 	"github.com/k0nsta/rigger/internal/state"
@@ -59,6 +65,435 @@ func TestValidate(t *testing.T) {
 	require.NoError(t, c.run(context.Background(), []string{"validate", "../../example"}))
 	assert.Contains(t, out.String(), "ok")
 	require.ErrorContains(t, c.run(context.Background(), []string{"validate", t.TempDir()}), "read manifest")
+}
+
+func TestJSONRunWritesOneRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		wantState string
+	}{
+		{"success", []string{"validate", "../../example", "--json"}, "done"},
+		{"failure", []string{"validate", t.TempDir(), "--json"}, "error"},
+		{"flag error", []string{"validate", "--unknown", "--json"}, "error"},
+		{"usage", []string{"--json"}, "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newCLI(t, false)
+			var stdout, stderr bytes.Buffer
+			c.out, c.err = &stdout, &stderr
+			err := c.run(context.Background(), tc.args)
+			var code exitCode
+			require.ErrorAs(t, err, &code)
+			var record map[string]any
+			dec := json.NewDecoder(strings.NewReader(stdout.String()))
+			require.NoError(t, dec.Decode(&record))
+			var extra any
+			assert.ErrorIs(t, dec.Decode(&extra), io.EOF)
+			assert.Equal(t, tc.wantState, record["state"])
+			assert.Equal(t, float64(1), record["v"])
+			if tc.name == "success" {
+				golden, readErr := os.ReadFile("testdata/json/validate.json")
+				require.NoError(t, readErr)
+				var want map[string]any
+				require.NoError(t, json.Unmarshal(golden, &want))
+				assert.Equal(t, want, record)
+			}
+			wantCode := exitCode(1)
+			if tc.wantState == "done" {
+				wantCode = 0
+			}
+			assert.Equal(t, wantCode, code)
+		})
+	}
+}
+
+func assertJSONFixtureFields(t *testing.T, record map[string]any, name string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "json", name))
+	require.NoError(t, err)
+	var expected map[string]any
+	require.NoError(t, json.Unmarshal(data, &expected))
+	for key, value := range expected {
+		assertJSONSubset(t, record[key], value, "fixture "+name+" field "+key)
+	}
+}
+
+func assertJSONSubset(t *testing.T, got, want any, message string) {
+	t.Helper()
+	switch expected := want.(type) {
+	case map[string]any:
+		actual, ok := got.(map[string]any)
+		require.True(t, ok, message)
+		for key, value := range expected {
+			assertJSONSubset(t, actual[key], value, message+"."+key)
+		}
+	case []any:
+		actual, ok := got.([]any)
+		require.True(t, ok, message)
+		require.GreaterOrEqual(t, len(actual), len(expected), message)
+		for i, value := range expected {
+			assertJSONSubset(t, actual[i], value, message)
+		}
+	default:
+		assert.Equal(t, want, got, message)
+	}
+}
+
+func TestJSONRejectsYesAndExitCodes(t *testing.T) {
+	c, _ := newCLI(t, false)
+	var stdout bytes.Buffer
+	c.out = &stdout
+	c.err = io.Discard
+	err := c.run(context.Background(), []string{"apply", "--yes", "--json"})
+	var code exitCode
+	require.ErrorAs(t, err, &code)
+	assert.Equal(t, exitCode(jsonout.ExitError), code)
+	assert.Contains(t, stdout.String(), `"kind":"usage"`)
+	assert.Equal(t, []int{0, 1, 3, 4}, []int{jsonout.ExitCode(jsonout.Done), jsonout.ExitCode(jsonout.Error), jsonout.ExitCode(jsonout.NeedsAnswers), jsonout.ExitCode(jsonout.NeedsPerson)})
+
+	repoDir := filepath.Join(c.home, "setup")
+	testutil.WriteFile(t, filepath.Join(repoDir, "manifest.yaml"), `version: 1
+profiles:
+  laptop: {components: [base]}
+components:
+  - id: base
+    title: Base
+    group: system
+    cmds: [{run: "true", check: "false"}]
+`)
+	stdout.Reset()
+	err = c.run(context.Background(), []string{"apply", "--repo", repoDir, "--host", "box", "--profile", "laptop", "--only", "base", "--json"})
+	assertJSONExit(t, err, 0)
+	var record map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &record))
+	require.NotEmpty(t, record["log"], "apply run record should name its run log")
+}
+
+func TestApplyJSONDryRunAndRun(t *testing.T) {
+	for _, dryRun := range []bool{true, false} {
+		t.Run(map[bool]string{true: "dry-run", false: "run"}[dryRun], func(t *testing.T) {
+			c, _ := newCLI(t, false)
+			repoDir := filepath.Join(c.home, "setup")
+			testutil.WriteFile(t, filepath.Join(repoDir, "manifest.yaml"), `version: 1
+profiles:
+  laptop: {components: [base]}
+components:
+  - id: base
+    title: Base
+    group: system
+    cmds: [{run: "true", check: "false"}]
+`)
+			args := []string{"apply", "--repo", repoDir, "--host", "box", "--profile", "laptop", "--only", "base"}
+			if dryRun {
+				args = append(args, "--dry-run")
+			}
+			args = append(args, "--json")
+			var stdout, stderr bytes.Buffer
+			c.out, c.err = &stdout, &stderr
+			assertJSONExit(t, c.run(context.Background(), args), 0)
+			var got map[string]any
+			require.NoError(t, json.Unmarshal(stdout.Bytes(), &got), "%s", stderr.String())
+			assert.Equal(t, "done", got["state"])
+			assert.Equal(t, dryRun, got["dry_run"])
+			assert.Equal(t, "laptop", got["profile"])
+			if dryRun {
+				assert.Equal(t, float64(1), got["pending"])
+				assertJSONFixtureFields(t, got, "apply-dry-run.json")
+				return
+			}
+			assert.Equal(t, []any{"base"}, got["applied"])
+			assertJSONFixtureFields(t, got, "apply-run.json")
+		})
+	}
+}
+
+func TestApplyJSONReportsUnreadableOpSecretAsNeedsPerson(t *testing.T) {
+	c, _ := newCLI(t, false)
+	repoDir := filepath.Join(c.home, "setup")
+	testutil.WriteFile(t, filepath.Join(repoDir, "manifest.yaml"), `version: 1
+profiles:
+  laptop: {components: [private]}
+components:
+  - id: private
+    group: tools
+    cmds: [{run: "true", check: "false", secrets: [TOKEN]}]
+`)
+	testutil.WriteFile(t, filepath.Join(c.home, ".config", "rigger", "secrets.env"), "TOKEN=op://vault/item/token\n")
+	bin := filepath.Join(c.home, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0o755))
+	testutil.WriteFile(t, filepath.Join(bin, "op"), "#!/bin/sh\nexit 1\n")
+	require.NoError(t, os.Chmod(filepath.Join(bin, "op"), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	var stdout bytes.Buffer
+	c.out = &stdout
+	c.err = io.Discard
+	err := c.run(context.Background(), []string{"apply", "--repo", repoDir, "--host", "box", "--profile", "laptop", "--json"})
+	assertJSONExit(t, err, jsonout.ExitNeedsPerson)
+	var record map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &record))
+	require.Equal(t, "needs_person", record["state"])
+	person := record["person"].([]any)
+	require.Len(t, person, 1)
+	assert.Equal(t, "secret", person[0].(map[string]any)["needs"])
+}
+
+func TestApplyJSONLinkQuestionRound(t *testing.T) {
+	c, _ := newCLI(t, false)
+	repoDir := filepath.Join(c.home, "setup")
+	testutil.WriteFile(t, filepath.Join(repoDir, "manifest.yaml"), `version: 1
+profiles: {}
+components:
+  - id: cfg
+    group: files
+    links: [{src: settings, dst: ~/.settings}]
+`)
+	testutil.WriteFile(t, filepath.Join(repoDir, "settings"), "repo\n")
+	testutil.WriteFile(t, filepath.Join(repoDir, "hosts", "box.yaml"), "add: [cfg]\n")
+	testutil.WriteFile(t, filepath.Join(c.home, ".settings"), "live\n")
+	base := []string{"apply", "--repo", repoDir, "--host", "box", "--only", "cfg"}
+	first := runSyncJSON(t, c, base...)
+	assertJSONFixtureFields(t, first, "apply-question.json")
+	questions := syncQuestions(t, first)
+	require.Len(t, questions, 1)
+	assert.Equal(t, "replaced_link", questions[0]["kind"])
+	assert.Equal(t, "link:~/.settings", questions[0]["id"])
+	answer, _ := json.Marshal(map[string]string{"link:~/.settings": "leave"})
+	args := append(append([]string{}, base...), "--answers", string(answer), "--json")
+	var stdout bytes.Buffer
+	c.out = &stdout
+	c.err = io.Discard
+	err := c.run(context.Background(), args)
+	assertJSONExit(t, err, 0)
+	var second map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &second))
+	assert.Equal(t, "done", second["state"])
+	assert.Equal(t, []any{"cfg"}, second["applied"])
+}
+
+func TestApplyJSONNeedsPerson(t *testing.T) {
+	c, _ := newCLI(t, false)
+	repoDir := filepath.Join(c.home, "setup")
+	testutil.WriteFile(t, filepath.Join(repoDir, "manifest.yaml"), `version: 1
+profiles: {}
+components:
+  - id: broken
+    group: system
+    cmds: [{run: "false"}]
+`)
+	var stdout bytes.Buffer
+	c.out = &stdout
+	c.err = io.Discard
+	err := c.run(context.Background(), []string{"apply", "--repo", repoDir, "--host", "box", "--only", "broken", "--json"})
+	assertJSONExit(t, err, 4)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &got))
+	assert.Equal(t, "needs_person", got["state"])
+	assert.Equal(t, "failed", got["person"].([]any)[0].(map[string]any)["needs"])
+	assertJSONFixtureFields(t, got, "apply-person.json")
+}
+
+func TestHeldRepoLockReportsBusy(t *testing.T) {
+	c, _ := newCLI(t, false)
+	repoDir := filepath.Join(c.home, "setup")
+	testutil.WriteFile(t, filepath.Join(repoDir, "manifest.yaml"), "version: 1\nprofiles:\n  laptop:\n    components: []\ncomponents: []\n")
+	lock, err := app.AcquireLock(context.Background(), c.home, repoDir)
+	require.NoError(t, err)
+	defer func() { _ = lock.Close() }()
+
+	var stdout, stderr bytes.Buffer
+	c.out, c.err = &stdout, &stderr
+	err = c.run(context.Background(), []string{"apply", "--repo", repoDir, "--host", "box", "--profile", "laptop", "--json"})
+	assertJSONExit(t, err, 1)
+	var record map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &record))
+	assert.Equal(t, "busy", record["error"].(map[string]any)["kind"])
+
+	stdout.Reset()
+	c.isTTY = true
+	err = c.run(context.Background(), []string{"apply", "--repo", repoDir, "--host", "box", "--profile", "laptop"})
+	require.ErrorIs(t, err, app.ErrBusy)
+	assert.Contains(t, err.Error(), "setup repo is busy")
+}
+
+func TestStatusJSONGolden(t *testing.T) {
+	c, _ := newCLI(t, false)
+	repoDir := filepath.Join(c.home, "setup")
+	require.NoError(t, os.MkdirAll(filepath.Join(repoDir, "hosts"), 0o755))
+	testutil.WriteFile(t, filepath.Join(repoDir, "manifest.yaml"), `version: 1
+profiles:
+  laptop:
+    components: [base]
+components:
+  - id: base
+    title: Base tools
+    group: system
+    cmds:
+      - run: true
+        check: "true"
+  - id: cfg
+    group: system
+    links: [{src: settings.json, dst: ~/.settings.json}]
+`)
+	testutil.WriteFile(t, filepath.Join(repoDir, "settings.json"), "{\"model\":\"shared\"}\n")
+	testutil.WriteFile(t, filepath.Join(repoDir, "hosts", "box.yaml"), "profile: laptop\nadd: [base]\noverrides:\n  settings.json:\n    model: opus\n")
+	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"commit", "-qm", "init"}} {
+		require.NoError(t, exec.Command("git", append([]string{"-C", repoDir}, args...)...).Run())
+	}
+	var stdout, stderr bytes.Buffer
+	c.out, c.err = &stdout, &stderr
+	err := c.run(context.Background(), []string{"status", "--repo", repoDir, "--host", "box", "--json"})
+	assertJSONExit(t, err, 0)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &got))
+	wantBytes, readErr := os.ReadFile("testdata/json/status-overrides.json")
+	require.NoError(t, readErr)
+	var want map[string]any
+	require.NoError(t, json.Unmarshal(wantBytes, &want))
+	want["platform"] = runtime.GOOS
+	assert.Equal(t, want, got)
+}
+
+func TestStatusJSONMissingSecretByNameOnly(t *testing.T) {
+	c, _ := newCLI(t, false)
+	repoDir := filepath.Join(c.home, "setup")
+	testutil.WriteFile(t, filepath.Join(repoDir, "manifest.yaml"), `version: 1
+profiles:
+  laptop:
+    components: [private]
+components:
+  - id: private
+    title: Private config
+    group: system
+    seeds:
+      - src: private.template
+        dst: ~/.private-config
+        secrets: [TOKEN]
+`)
+	testutil.WriteFile(t, filepath.Join(repoDir, "private.template"), "token=${TOKEN}\n")
+	secretsPath := filepath.Join(c.home, ".config", "rigger", "secrets.env")
+	testutil.WriteFile(t, secretsPath, "TOKEN=op://vault/item/token\n")
+	bin := filepath.Join(c.home, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0o755))
+	testutil.WriteFile(t, filepath.Join(bin, "op"), "#!/bin/sh\necho signed out >&2\nexit 1\n")
+	require.NoError(t, os.Chmod(filepath.Join(bin, "op"), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	var stdout, stderr bytes.Buffer
+	c.out, c.err = &stdout, &stderr
+	err := c.run(context.Background(), []string{"status", "--repo", repoDir, "--host", "box", "--json"})
+	assertJSONExit(t, err, 0)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &got))
+	assert.Equal(t, []any{"TOKEN"}, got["missing_secrets"])
+	assert.NotContains(t, stdout.String(), "op://")
+	assert.NotContains(t, stdout.String(), "signed out")
+	components := got["components"].([]any)
+	assert.Equal(t, "needs-secret", components[0].(map[string]any)["state"])
+}
+
+func TestStatusJSONOffDefaultBranch(t *testing.T) {
+	c, _ := newCLI(t, false)
+	repoDir := filepath.Join(c.home, "setup")
+	testutil.WriteFile(t, filepath.Join(repoDir, "manifest.yaml"), `version: 1
+profiles:
+  laptop:
+    components: []
+components: []
+`)
+	gitTest(t, repoDir, "init", "-q", "-b", "main")
+	gitTest(t, repoDir, "config", "user.email", "test@example.com")
+	gitTest(t, repoDir, "config", "user.name", "Test")
+	gitTest(t, repoDir, "add", ".")
+	gitTest(t, repoDir, "commit", "-qm", "initial")
+	gitTest(t, repoDir, "branch", "feature")
+	gitTest(t, repoDir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+	gitTest(t, repoDir, "switch", "feature")
+	var stdout, stderr bytes.Buffer
+	c.out, c.err = &stdout, &stderr
+	assertJSONExit(t, c.run(context.Background(), []string{"status", "--repo", repoDir, "--host", "box", "--profile", "laptop", "--json"}), 0)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &got))
+	branch := got["branch"].(map[string]any)
+	assert.Equal(t, "feature", branch["name"])
+	assert.Equal(t, "main", branch["default"])
+	assert.Equal(t, true, branch["off_default"])
+}
+
+func TestStatusJSONErrorKinds(t *testing.T) {
+	assert.Equal(t, "no_host", jsonError(fmt.Errorf("hosts/box.yaml %w", app.ErrNoHost)).Kind)
+	assert.Equal(t, "no_profile", jsonError(app.ErrNoProfile).Kind)
+	assert.Equal(t, "other", jsonError(errors.New("invalid profile in manifest")).Kind)
+	// An omitted profile in a repo with multiple profiles is a readable JSON error record.
+	c, _ := newCLI(t, false)
+	repoDir := filepath.Join(c.home, "setup")
+	testutil.WriteFile(t, filepath.Join(repoDir, "manifest.yaml"), `version: 1
+profiles:
+  one: {components: []}
+  two: {components: []}
+components: []
+`)
+	var stdout, stderr bytes.Buffer
+	c.out, c.err = &stdout, &stderr
+	err := c.run(context.Background(), []string{"status", "--repo", repoDir, "--host", "box", "--json"})
+	var code exitCode
+	require.ErrorAs(t, err, &code)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &got))
+	assert.Equal(t, "no_profile", got["error"].(map[string]any)["kind"])
+}
+
+func gitTest(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+}
+
+func assertJSONExit(t *testing.T, err error, want int) {
+	t.Helper()
+	var code exitCode
+	require.ErrorAs(t, err, &code)
+	assert.Equal(t, exitCode(want), code)
+}
+
+func TestJSONCancelledRunStopsChildAndWritesError(t *testing.T) {
+	repo := t.TempDir()
+	testutil.WriteFile(t, filepath.Join(repo, "manifest.yaml"), `version: 1
+profiles:
+  test:
+    components: [slow]
+components:
+  - id: slow
+    title: Slow
+    group: base
+    cmds:
+      - run: sleep 30
+`)
+	testutil.WriteFile(t, filepath.Join(repo, "hosts", "box.yaml"), "profile: test\n")
+	c, _ := newCLI(t, true)
+	var stdout, stderr bytes.Buffer
+	c.out, c.err = &stdout, &stderr
+	c.in = strings.NewReader("y\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	started := time.Now()
+	go func() { done <- c.run(ctx, []string{"apply", "--repo", repo, "--host", "box", "--json"}) }()
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		var code exitCode
+		require.ErrorAs(t, err, &code)
+		assert.Equal(t, exitCode(1), code)
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled command did not stop")
+	}
+	assert.Less(t, time.Since(started), 5*time.Second)
+	var record map[string]any
+	require.NoError(t, json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &record))
+	assert.Equal(t, "error", record["state"])
+	assert.Equal(t, float64(1), record["v"])
 }
 
 func TestSkillInstallCLI(t *testing.T) {
@@ -278,6 +713,33 @@ func TestApplyFirstRunLinks(t *testing.T) {
 	assert.Contains(t, testutil.ReadFile(t, backups[0]), "name = pre-existing")
 }
 
+func TestApplyRegistersOverrideFilter(t *testing.T) {
+	c, out := newCLI(t, false)
+	repoDir := filepath.Join(c.home, "setup")
+	testutil.WriteFile(t, filepath.Join(repoDir, "manifest.yaml"), `version: 1
+profiles:
+  laptop: {components: [base]}
+components:
+  - id: base
+    group: system
+    cmds: [{check: "true", run: "true"}]
+  - id: config
+    group: system
+    links: [{src: settings.json, dst: ~/.settings.json}]
+`)
+	testutil.WriteFile(t, filepath.Join(repoDir, "settings.json"), "{\"model\":\"shared\"}\n")
+	testutil.WriteFile(t, filepath.Join(repoDir, "hosts", "box.yaml"), "profile: laptop\noverrides:\n  settings.json:\n    model: opus\n")
+	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"add", "-A"}, {"commit", "-q", "-m", "init"}} {
+		require.NoError(t, exec.Command("git", append([]string{"-C", repoDir}, args...)...).Run())
+	}
+	require.NoError(t, c.run(context.Background(), []string{"apply", "--yes", "--repo", repoDir, "--host", "box"}))
+	assert.Contains(t, gitT(t, repoDir, "config", "--get", "filter.rigger.clean"), "filter clean --host 'box' %f")
+	attrs, err := os.ReadFile(filepath.Join(repoDir, ".git", "info", "attributes"))
+	require.NoError(t, err)
+	assert.Contains(t, string(attrs), "settings.json filter=rigger")
+	_ = out
+}
+
 func TestApplySaysSeedKept(t *testing.T) {
 	repo := copyExample(t)
 	testutil.WriteFile(t, filepath.Join(repo, "hosts", "h.yaml"), "profile: server\nadd: [tool-config]\n")
@@ -433,6 +895,36 @@ func TestAdoptSeedAndLink(t *testing.T) {
 	assert.Contains(t, testutil.ReadFile(t, filepath.Join(repo, "git", ".gitconfig")), "name = mine")
 
 	require.ErrorContains(t, c.run(ctx, []string{"adopt", "~/.unknown", "--repo", repo}), "not a seed or link of any component")
+}
+
+func TestAdoptJSONReportsSeedWarningAndLinkPath(t *testing.T) {
+	ctx := context.Background()
+	repoDir := copyExample(t)
+	c, _ := newCLI(t, false)
+	secrets := filepath.Join(c.home, ".config", "rigger", "secrets.env")
+	testutil.WriteFile(t, secrets, "TOOL_TOKEN=tok-123456\n")
+	require.NoError(t, c.run(ctx, []string{"apply", "--yes", "--repo", repoDir, "--host", "h", "--only", "tool-config"}))
+	seedPath := filepath.Join(c.home, ".config", "tool", "config.toml")
+	testutil.WriteFile(t, seedPath, "theme = \"light\"\n")
+	linkPath := filepath.Join(c.home, ".gitconfig")
+	testutil.WriteFile(t, linkPath, "[user]\n  name = mine\n")
+	var stdout bytes.Buffer
+	c.out = &stdout
+	c.err = io.Discard
+	err := c.run(ctx, []string{"adopt", "~/.config/tool/config.toml", linkPath, "--repo", repoDir, "--host", "h", "--json"})
+	assertJSONExit(t, err, 0)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &got))
+	items := got["adopted"].([]any)
+	require.Len(t, items, 2)
+	seed := items[0].(map[string]any)
+	assert.Equal(t, "~/.config/tool/config.toml", seed["path"])
+	assert.Equal(t, "TOOL_TOKEN not found in the file, its placeholder is gone", seed["warning"])
+	assertJSONFixtureFields(t, seed, "adopt-seed.json")
+	link := items[1].(map[string]any)
+	assert.Equal(t, "~/.gitconfig", link["path"])
+	assert.Equal(t, "link", link["kind"])
+	assertJSONFixtureFields(t, link, "adopt-link.json")
 }
 
 func TestMissingSecretsSaysWhere(t *testing.T) {

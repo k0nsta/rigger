@@ -16,7 +16,10 @@ import (
 	"github.com/k0nsta/rigger/internal/app"
 	"github.com/k0nsta/rigger/internal/engine"
 	"github.com/k0nsta/rigger/internal/manifest"
+	"github.com/k0nsta/rigger/internal/sh"
 	"github.com/k0nsta/rigger/internal/state"
+	"github.com/k0nsta/rigger/internal/syncer"
+	"github.com/k0nsta/rigger/internal/syncflow"
 	"github.com/k0nsta/rigger/internal/testutil"
 )
 
@@ -45,6 +48,113 @@ func TestAskStray(t *testing.T) {
 			assert.Equal(t, tt.reasked, strings.Contains(out.String(), "type a number from 1 to 7"))
 		})
 	}
+}
+
+func TestSyncPromptDecideKeysDefaultsToKeepAndCanShare(t *testing.T) {
+	c, out := newCLI(t, true)
+	a := &syncPrompt{c: c, in: bufio.NewReader(strings.NewReader("\ns\n"))}
+	decisions := a.DecideKeys([]syncflow.KeyQuestion{{Path: "claude/settings.json", Key: "model", Value: `"opus"`, RepoValue: `"fable"`, Reason: "another machine owns this key"}, {Path: "settings.json", Key: "effortLevel", Value: `"high"`, RepoValue: `"low"`, Reason: "known per-machine setting"}})
+	require.Equal(t, []syncflow.KeyDecision{{Path: "claude/settings.json", Key: "model", Keep: true}, {Path: "settings.json", Key: "effortLevel", Keep: false}}, decisions)
+	assert.Contains(t, out.String(), `claude/settings.json: model is "opus" here, "fable" in the repo (another machine owns this key)`)
+	assert.Contains(t, out.String(), "keep it for this machine, or share it? [K/s]")
+}
+
+func TestSyncPromptDecideKeysAcceptsKeepAndKeepsOnClosedInput(t *testing.T) {
+	for _, tt := range []struct {
+		name, input string
+	}{
+		{name: "short answer", input: "k\n"},
+		{name: "full answer", input: "keep\n"},
+		{name: "closed input"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := newCLI(t, true)
+			a := &syncPrompt{c: c, in: bufio.NewReader(strings.NewReader(tt.input))}
+			decisions := a.DecideKeys([]syncflow.KeyQuestion{{Path: "settings.json", Key: "model"}})
+			require.Equal(t, []syncflow.KeyDecision{{Path: "settings.json", Key: "model", Keep: true}}, decisions)
+		})
+	}
+}
+
+func TestSyncKeyQuestionsFlagsMachineValuesAndLeavesSharedKeysForFiles(t *testing.T) {
+	repoDir := t.TempDir()
+	for _, args := range [][]string{{"init", "-q"}, {"config", "user.email", "test@example.com"}, {"config", "user.name", "Test"}} {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	path := filepath.Join(repoDir, "claude", "settings.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	testutil.WriteFile(t, path, `{"model":"fable","custom":"same","path":"/tmp"}`)
+	testutil.WriteFile(t, filepath.Join(repoDir, "hosts", "other.yaml"), "overrides:\n  claude/settings.json:\n    custom: owned\n")
+	for _, args := range [][]string{{"add", "."}, {"commit", "-m", "base"}} {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	testutil.WriteFile(t, path, `{"model":"opus","custom":"different","path":"/home/me/work","ordinary":"share"}`)
+	session := &app.Session{Repo: repoDir, Home: "/home/me", Host: "laptop", HostFile: &state.HostFile{Overrides: map[string]map[string]any{}}, Local: &state.Local{SharedKeys: map[string][]string{}}, LocalPath: filepath.Join(t.TempDir(), "state.yaml"), Exec: sh.NewExec("/home/me")}
+	dep := &syncDependencies{session: session, syncer: &syncer.Syncer{Repo: repoDir, Runner: session.Exec}}
+	questions, err := dep.KeyQuestions(context.Background(), []syncer.Change{{Path: "claude/settings.json", Code: " M"}})
+	require.NoError(t, err)
+	require.Len(t, questions, 3)
+	assert.Equal(t, "custom", questions[0].Key)
+	assert.Equal(t, "another machine owns this key", questions[0].Reason)
+	assert.Equal(t, "model", questions[1].Key)
+	assert.Equal(t, "known per-machine setting", questions[1].Reason)
+	assert.Equal(t, "path", questions[2].Key)
+	assert.Equal(t, "contains this machine's home path", questions[2].Reason)
+	// A shared choice persists locally and suppresses only that key next time.
+	require.NoError(t, dep.ShareKey(context.Background(), questions[1]))
+	questions, err = dep.KeyQuestions(context.Background(), []syncer.Change{{Path: "claude/settings.json", Code: " M"}})
+	require.NoError(t, err)
+	assert.Len(t, questions, 2)
+	require.NoError(t, dep.KeepKey(context.Background(), questions[0]))
+	show, err := exec.Command("git", "-C", repoDir, "show", "HEAD:hosts/laptop.yaml").CombinedOutput()
+	require.NoError(t, err)
+	assert.Contains(t, string(show), "custom: different")
+	attrs, err := os.ReadFile(filepath.Join(repoDir, ".git", "info", "attributes"))
+	require.NoError(t, err)
+	assert.Contains(t, string(attrs), "claude/settings.json filter=rigger")
+	changes, err := dep.syncer.Changes(context.Background())
+	require.NoError(t, err)
+	for _, change := range changes {
+		assert.NotEqual(t, "hosts/laptop.yaml", change.Path)
+	}
+}
+
+func TestCaptureLiveOverrideCommitsHostAndRestatKeepsLiveValue(t *testing.T) {
+	repoDir := t.TempDir()
+	for _, args := range [][]string{{"init", "-q"}, {"config", "user.email", "test@example.com"}, {"config", "user.name", "Test"}} {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	source := filepath.Join(repoDir, "settings.json")
+	testutil.WriteFile(t, source, `{"model":"opus"}`)
+	hostPath := filepath.Join(repoDir, "hosts", "laptop.yaml")
+	testutil.WriteFile(t, hostPath, "overrides:\n  settings.json:\n    model: opus\n")
+	for _, args := range [][]string{{"add", "."}, {"commit", "-m", "base"}} {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	home := t.TempDir()
+	target := filepath.Join(home, "settings.json")
+	require.NoError(t, os.Symlink(source, target))
+	testutil.WriteFile(t, target, `{"model":"fable"}`)
+	localPath := filepath.Join(t.TempDir(), "state.yaml")
+	session := &app.Session{Repo: repoDir, Home: home, Host: "laptop", HostFile: &state.HostFile{Overrides: map[string]map[string]any{"settings.json": {"model": "opus"}}}, Local: &state.Local{}, LocalPath: localPath, Exec: sh.NewExec(home), Manifest: &manifest.Manifest{Components: []manifest.Component{{Links: []manifest.Link{{Src: "settings.json", Dst: "~/settings.json"}}}}}}
+	session.Engine = &engine.Engine{Env: &action.Env{Repo: repoDir, Home: home}}
+	dep := &syncDependencies{session: session, syncer: &syncer.Syncer{Repo: repoDir, Runner: session.Exec, Overrides: session.HostFile.Overrides}}
+	require.NoError(t, dep.captureLiveOverrides(context.Background()))
+	assert.Equal(t, "fable", session.HostFile.Overrides["settings.json"]["model"])
+	_, err := exec.Command("git", "-C", repoDir, "diff", "--quiet", "HEAD", "--", "hosts/laptop.yaml").CombinedOutput()
+	require.NoError(t, err)
+	require.NoError(t, dep.restatOwned(context.Background()))
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Contains(t, string(got), `"model":"fable"`)
 }
 
 func TestHandleStraysShowsProfilesAndWritesAnswers(t *testing.T) {
@@ -202,17 +312,55 @@ func TestSyncListsWaitingSecrets(t *testing.T) {
 	repo, _ := syncRepo(t)
 	path := filepath.Join(repo, "manifest.yaml")
 	data := testutil.ReadFile(t, path)
-	data = strings.Replace(data, "components: [zsh, git]", "components: [zsh, git, private]", 1)
+	data = strings.Replace(data, "components: [zsh, git]", "components: [zsh, git, private, dependent]", 1)
+	data += "  - {id: private, group: shell, cmds: [{check: \"false\", run: \"true\", secrets: [TOKEN]}]}\n"
+	data += "  - {id: dependent, group: shell, requires: [private], cmds: [{check: \"false\", run: \"true\"}]}\n"
+	testutil.WriteFile(t, path, data)
+	gitT(t, repo, "add", "manifest.yaml")
+	gitT(t, repo, "-c", "user.name=box", "-c", "user.email=box@example.com", "commit", "-q", "-m", "add private")
+	c, out := newCLI(t, true)
+	err := c.run(context.Background(), []string{"sync", "--yes", "--no-push", "--repo", repo, "--host", "box"})
+	require.ErrorContains(t, err, "not finished: failed [], skipped [private, dependent]")
+	assert.Contains(t, out.String(), "waiting for a secret: private")
+	assert.Contains(t, out.String(), "missing secrets (components needing them are skipped): TOKEN")
+	assert.Contains(t, out.String(), "--  private skipped: waiting for a secret:")
+	assert.Contains(t, out.String(), "--  dependent skipped: needs private")
+	assert.NotContains(t, out.String(), "in sync")
+}
+
+func TestSyncOnlyWaitingSecretIsSkipped(t *testing.T) {
+	repo, _ := syncRepo(t)
+	path := filepath.Join(repo, "manifest.yaml")
+	data := testutil.ReadFile(t, path)
+	data = strings.Replace(data, "components: [zsh, git]", "components: [private]", 1)
 	data += "  - {id: private, group: shell, cmds: [{check: \"false\", run: \"true\", secrets: [TOKEN]}]}\n"
 	testutil.WriteFile(t, path, data)
 	gitT(t, repo, "add", "manifest.yaml")
 	gitT(t, repo, "-c", "user.name=box", "-c", "user.email=box@example.com", "commit", "-q", "-m", "add private")
 	c, out := newCLI(t, true)
-	require.NoError(t, c.run(context.Background(), []string{"sync", "--yes", "--no-push", "--repo", repo, "--host", "box"}))
+	err := c.run(context.Background(), []string{"sync", "--yes", "--no-push", "--repo", repo, "--host", "box"})
+	require.ErrorContains(t, err, "not finished: failed [], skipped [private]")
 	assert.Contains(t, out.String(), "waiting for a secret: private")
-	assert.Contains(t, out.String(), "missing secrets (components needing them are skipped): TOKEN")
-	assert.NotContains(t, out.String(), "not finished:")
-	assert.NotContains(t, out.String(), "in sync")
+	assert.Contains(t, out.String(), "private skipped: waiting for a secret:")
+}
+
+func TestSyncAsksAboutClashBeforePull(t *testing.T) {
+	repo, remote := syncRepo(t)
+	testutil.WriteFile(t, filepath.Join(repo, "git", ".gitconfig"), "# local edit\n")
+	remoteWork := filepath.Join(t.TempDir(), "remote-work")
+	gitT(t, "", "clone", "-q", remote, remoteWork)
+	testutil.WriteFile(t, filepath.Join(remoteWork, "git", ".gitconfig"), "# remote edit\n")
+	gitT(t, remoteWork, "add", "git/.gitconfig")
+	gitT(t, remoteWork, "-c", "user.name=other", "-c", "user.email=other@example.com", "commit", "-q", "-m", "remote edit")
+	gitT(t, remoteWork, "push", "-q", "origin", "main")
+
+	c, out := newCLI(t, true)
+	c.in = strings.NewReader("none\ny\n")
+	err := c.run(context.Background(), []string{"sync", "--repo", repo, "--host", "box", "--no-push"})
+	require.NoError(t, err)
+	got := out.String()
+	assert.Less(t, strings.Index(got, "drop your edits to them"), strings.Index(got, "pulling…"))
+	assert.Equal(t, "# remote edit\n", testutil.ReadFile(t, filepath.Join(repo, "git", ".gitconfig")))
 }
 
 func TestSyncCleanRunSaysInSync(t *testing.T) {
@@ -220,6 +368,22 @@ func TestSyncCleanRunSaysInSync(t *testing.T) {
 	c, out := newCLI(t, true)
 	require.NoError(t, c.run(context.Background(), []string{"sync", "--yes", "--repo", repo, "--host", "box"}))
 	assert.Contains(t, out.String(), "in sync")
+}
+
+func TestSyncRegistersOverrideFilter(t *testing.T) {
+	repo, _ := syncRepo(t)
+	manifestPath := filepath.Join(repo, "manifest.yaml")
+	testutil.WriteFile(t, manifestPath, testutil.ReadFile(t, manifestPath)+"  - {id: settings, group: shell, links: [{src: settings.json, dst: ~/.settings.json}]}\n")
+	testutil.WriteFile(t, filepath.Join(repo, "settings.json"), "{\"model\":\"shared\"}\n")
+	testutil.WriteFile(t, filepath.Join(repo, "hosts", "box.yaml"), "profile: laptop\noverrides:\n  settings.json:\n    model: opus\n")
+	gitT(t, repo, "add", "manifest.yaml", "settings.json", "hosts/box.yaml")
+	gitT(t, repo, "-c", "user.name=box", "-c", "user.email=box@example.com", "commit", "-q", "-m", "add override")
+	c, _ := newCLI(t, true)
+	require.NoError(t, c.run(context.Background(), []string{"sync", "--yes", "--no-push", "--repo", repo, "--host", "box"}))
+	assert.Contains(t, gitT(t, repo, "config", "--get", "filter.rigger.clean"), "filter clean --host 'box' %f")
+	attrs, err := os.ReadFile(filepath.Join(repo, ".git", "info", "attributes"))
+	require.NoError(t, err)
+	assert.Contains(t, string(attrs), "settings.json filter=rigger")
 }
 
 func TestSyncAppliesPickedAndDropsFromHost(t *testing.T) {
@@ -230,7 +394,10 @@ func TestSyncAppliesPickedAndDropsFromHost(t *testing.T) {
 	require.NoError(t, c.run(context.Background(), []string{"sync", "--repo", repo, "--host", "box"}))
 
 	got := out.String()
-	assert.Regexp(t, `\[1\] zsh +missing +~/\.zshrc missing +\(in profile laptop\)`, got)
+	assert.Contains(t, got, "  [1] zsh (missing)\n")
+	assert.Contains(t, got, "      link ~/.zshrc → zsh/.zshrc\n")
+	assert.Contains(t, got, "      in profile laptop, which this machine uses\n")
+	assert.NotContains(t, got, "~/.zshrc missing", "the summary column is replaced by readable steps")
 	assert.Contains(t, got, "dropped zsh from hosts/box.yaml")
 	assert.Equal(t, filepath.Join(repo, "git", ".gitconfig"), testutil.Readlink(t, filepath.Join(c.home, ".gitconfig")))
 	assert.NoFileExists(t, filepath.Join(c.home, ".zshrc"))
@@ -362,9 +529,9 @@ components:
   - {id: zsh, group: shell, links: [{src: zsh/.zshrc, dst: ~/.zshrc}]}
   - {id: layouts, title: app layouts, group: shell, layouts: {src: app/layouts, dst: ~/app, files: ["*.json"]}}
 `,
-		"zsh/.zshrc":                  "# zsh\n",
+		"zsh/.zshrc": "# zsh\n",
 		"app/layouts/" + snapshotHost + "/window.json": "{\"w\": 1}\n",
-		"hosts/box.yaml":              "profile: laptop\n",
+		"hosts/box.yaml": "profile: laptop\n",
 	})
 	gitT(t, seed, "init", "-q", "-b", "main")
 	gitT(t, seed, "add", ".")

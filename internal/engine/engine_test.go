@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -65,6 +67,80 @@ components:
 	require.Len(t, fs.cmds, 2)
 	assert.Equal(t, []string{"CODE=/home/me/code"}, fs.cmds[0].Env)
 	assert.ElementsMatch(t, []string{"CODE=/home/me/code", "TOKEN=secret"}, fs.cmds[1].Env)
+}
+
+func TestOverrideIsAppliedAfterLink(t *testing.T) {
+	e, fs := newEngine(t, `
+version: 1
+components:
+  - id: cfg
+    group: g
+    links: [{src: settings.json, dst: ~/.config/settings.json}]
+`, map[string]string{"settings.json": "{}\n"}, nil)
+	e.Overrides = map[string]map[string]any{"settings.json": {"model": "opus"}}
+	fs.answers = map[string]sh.Result{}
+	fs.answers["git -C "+e.Env.Repo+" hash-object"] = sh.Result{Output: "same"}
+	fs.answers["git -C "+e.Env.Repo+" rev-parse HEAD:settings.json"] = sh.Result{Output: "same"}
+	fs.answers["git -C "+e.Env.Repo+" add"] = sh.Result{}
+	statuses := plan(t, e, "cfg")
+	require.Len(t, statuses[0].Actions, 2)
+	assert.Equal(t, []string{"link ~/.config/settings.json → settings.json", "set missing keys in ~/.config/settings.json"}, statuses[0].Steps())
+	outcomes := e.Apply(context.Background(), statuses, Decisions{}, nil)
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, Done, outcomes[0].Kind)
+	data, err := os.ReadFile(filepath.Join(e.Env.Repo, "settings.json"))
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"model": "opus"`)
+}
+
+func TestComponentStatusSteps(t *testing.T) {
+	packages := []action.BrewPackage{
+		{Kind: action.KindBrew, Name: "node@22"},
+	}
+	sixPackages := make([]action.BrewPackage, 6)
+	for i := range sixPackages {
+		sixPackages[i] = action.BrewPackage{Kind: action.KindBrew, Name: fmt.Sprintf("pkg%d", i+1)}
+	}
+	tests := map[string]struct {
+		action ActionStatus
+		want   string
+	}{
+		"missing package named": {
+			action: ActionStatus{Kind: KindBrew, Target: "brew/dev.Brewfile", Status: action.Todo,
+				brewProbe: action.BrewProbe{Missing: packages}},
+			want: "install node@22 (brew/dev.Brewfile)",
+		},
+		"pending command run": {
+			action: ActionStatus{Kind: KindCmd, Status: action.Todo,
+				cmd: &action.Command{Cmd: manifest.Cmd{Name: "plugins", Check: "test -e plugins", Run: "zsh/install-plugins.sh"}}},
+			want: `run "plugins": zsh/install-plugins.sh`,
+		},
+		"command without check": {
+			action: ActionStatus{Kind: KindCmd, Status: action.Todo,
+				cmd: &action.Command{Cmd: manifest.Cmd{Name: "setup", Run: "echo one\necho two"}}},
+			want: `run "setup": echo one echo two (runs every time)`,
+		},
+		"link": {
+			action: ActionStatus{Kind: KindLink, Target: "~/.zshrc", Status: action.Missing,
+				link: &action.Link{Rel: "zsh/.zshrc"}},
+			want: "link ~/.zshrc → zsh/.zshrc",
+		},
+		"seed": {
+			action: ActionStatus{Kind: KindSeed, Target: "~/.config/tool/config.toml", Status: action.Missing},
+			want:   "seed ~/.config/tool/config.toml",
+		},
+		"six packages cut": {
+			action: ActionStatus{Kind: KindBrew, Target: "brew/dev.Brewfile", Status: action.Todo,
+				brewProbe: action.BrewProbe{Missing: sixPackages}},
+			want: "install pkg1, pkg2, pkg3, pkg4, pkg5 and 1 more (brew/dev.Brewfile)",
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cs := ComponentStatus{Actions: []ActionStatus{tt.action}}
+			require.Equal(t, []string{tt.want}, cs.Steps())
+		})
+	}
 }
 
 // newEngine builds an engine over a temp repo and HOME with a fake shell.

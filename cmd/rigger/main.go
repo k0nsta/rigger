@@ -11,12 +11,17 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 
+	"github.com/k0nsta/rigger/internal/action"
 	"github.com/k0nsta/rigger/internal/app"
+	"github.com/k0nsta/rigger/internal/jsonout"
 	"github.com/k0nsta/rigger/internal/manifest"
 	"github.com/k0nsta/rigger/internal/repo"
 	"github.com/k0nsta/rigger/internal/sh"
 	"github.com/k0nsta/rigger/internal/state"
+	"github.com/k0nsta/rigger/internal/syncer"
+	"github.com/k0nsta/rigger/internal/syncflow"
 )
 
 // version is set by goreleaser.
@@ -28,27 +33,33 @@ const usage = `usage: rigger [command] [flags]
 
 commands:
   init URL   clone your setup repo (default ~/<git-host>/<repo-name>) and start the installer
-  status     show what is installed and linked for this host
-  apply      install and link the selection (--profile, --only, --yes, --dry-run)
-  sync       commit local changes, pull other machines', re-apply, push (--yes, --no-push)
-  adopt P    take a live seeded or linked file back into the repo (secrets become ${VAR})
+  status     show what is installed and linked for this host (--json)
+  apply      install and link the selection (--profile, --only, --yes, --dry-run, --json)
+  sync       commit local changes, pull other machines', re-apply, push (--yes, --no-push, --json, --answers)
+  adopt P    take a live seeded or linked file back into the repo (secrets become ${VAR}; --json)
+  filter     git clean/smudge filter for per-host JSON overrides
   remote H   set up ssh host H: install rigger, clone the repo there, run the installer (--profile, --binary)
   skill      install the agent skill for Claude Code and Codex (install, --force)
-  validate   check a setup repo's manifest.yaml (DIR, --repo, this checkout, or the remembered repo)
+  validate   check a setup repo's manifest.yaml (DIR, --repo, this checkout, or the remembered repo; --json)
   version    print the version
 
 common flags: --repo DIR (or $RIGGER_REPO), --host NAME`
 
 // cli carries the process streams so commands are testable.
 type cli struct {
-	out, err io.Writer
-	in       io.Reader
-	isTTY    bool
-	home     string // empty = $HOME
+	out, err      io.Writer
+	in            io.Reader
+	isTTY         bool
+	home          string // empty = $HOME
+	jsonMode      bool
+	jsonData      map[string]any
+	jsonLog       string
+	jsonSecrets   []string
+	secretSources []*action.Secrets
 }
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	c := &cli{out: os.Stdout, err: os.Stderr, in: os.Stdin, isTTY: stdinIsTerminal()}
 	if err := c.run(ctx, os.Args[1:]); err != nil {
@@ -67,6 +78,11 @@ type exitCode int
 func (e exitCode) Error() string { return fmt.Sprintf("exit %d", int(e)) }
 
 func (c *cli) run(ctx context.Context, args []string) error {
+	for i, arg := range args {
+		if arg == "--json" {
+			return c.runJSON(ctx, args, i)
+		}
+	}
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") && args[0] != "-h" && args[0] != "--help" && args[0] != "--version" {
 		if !c.isTTY {
 			return errors.New(usage)
@@ -87,6 +103,8 @@ func (c *cli) run(ctx context.Context, args []string) error {
 		return c.validate(args[1:])
 	case "askpass":
 		return c.askpass(args[1:])
+	case "filter":
+		return c.filter(args[1:])
 	case "init":
 		return c.init(ctx, args[1:])
 	case "status":
@@ -107,6 +125,130 @@ func (c *cli) run(ctx context.Context, args []string) error {
 	default:
 		return fmt.Errorf("unknown command %q\n\n%s", args[0], usage)
 	}
+}
+
+func (c *cli) runJSON(ctx context.Context, args []string, jsonIndex int) error {
+	stdout := c.out
+	clean := append([]string(nil), args[:jsonIndex]...)
+	clean = append(clean, args[jsonIndex+1:]...)
+	command := "rigger"
+	if len(clean) > 0 && !strings.HasPrefix(clean[0], "-") {
+		command = clean[0]
+	}
+	for _, a := range clean {
+		if a == "--yes" {
+			rec := jsonout.Record{Version: jsonout.Version, Command: command, State: jsonout.Error, Error: &jsonout.ErrorRecord{Kind: "usage", Message: "--json cannot be used with --yes"}}
+			_, _ = fmt.Fprintln(stdout, rec.String())
+			return exitCode(jsonout.ExitError)
+		}
+	}
+	c.jsonMode = true
+	c.jsonData = nil
+	c.jsonLog = ""
+	c.jsonSecrets = nil
+	c.secretSources = nil
+	c.out = c.err // progress and command text are human output, never JSON stdout
+	err := c.run(ctx, clean)
+	state := jsonout.Done
+	var detail *jsonout.ErrorRecord
+	var need *syncNeedAnswers
+	if err != nil {
+		if errors.As(err, &need) {
+			state = jsonout.NeedsAnswers
+			kind := "needs_answers"
+			if need.Invalid {
+				state = jsonout.Error
+				kind = "invalid_answers"
+			}
+			c.jsonData = map[string]any{"step": need.step(), "questions": need.Questions}
+			if need.Invalid {
+				detail = &jsonout.ErrorRecord{Kind: kind, Message: err.Error()}
+			}
+		} else {
+			var person syncflow.PersonRequired
+			if errors.As(err, &person) {
+				state = jsonout.NeedsPerson
+			} else {
+				state = jsonout.Error
+				detail = jsonError(err)
+			}
+		}
+	}
+	for _, source := range c.secretSources {
+		c.jsonSecrets = append(c.jsonSecrets, source.Values()...)
+	}
+	rec := jsonout.Record{Version: jsonout.Version, Command: command, State: state, Log: c.jsonLog, Error: detail, Data: c.jsonData, Secrets: c.jsonSecrets}
+	_, writeErr := fmt.Fprintln(stdout, rec.String())
+	c.out = stdout
+	c.jsonMode = false
+	if writeErr != nil {
+		return writeErr
+	}
+	return exitCode(jsonout.ExitCode(state))
+}
+
+func (c *cli) rememberSecrets(s *app.Session) {
+	if c.jsonMode && s != nil && s.Secrets != nil {
+		c.secretSources = append(c.secretSources, s.Secrets)
+	}
+}
+
+// fixableError carries the JSON error kind and the commands a person can run to fix it.
+type fixableError struct {
+	kind string
+	fix  []string
+	err  error
+}
+
+func (e *fixableError) Error() string { return e.err.Error() }
+
+func (e *fixableError) Unwrap() error { return e.err }
+
+func jsonError(err error) *jsonout.ErrorRecord {
+	kind := "other"
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		kind = "other"
+	}
+	switch {
+	case errors.Is(err, app.ErrBusy):
+		kind = "busy"
+	case errors.Is(err, app.ErrNoProfile):
+		kind = "no_profile"
+	case errors.Is(err, syncer.ErrConflict):
+		kind = "conflict"
+	case errors.Is(err, syncer.ErrUncommitted):
+		kind = "uncommitted"
+	case errors.Is(err, syncer.ErrRebaseInProgress):
+		kind = "rebase_in_progress"
+	case errors.Is(err, syncer.ErrLeak):
+		kind = "leak"
+	case strings.Contains(err.Error(), "no answer from the remote"):
+		kind = "no_answer"
+	case errors.Is(err, app.ErrInvalidOverrides):
+		kind = jsonout.KindInvalidOverrides
+	case errors.Is(err, app.ErrNoHost):
+		kind = "no_host"
+	case strings.Contains(err.Error(), "usage:") || strings.HasPrefix(err.Error(), "unknown command") || strings.Contains(err.Error(), "flag provided but not defined"):
+		kind = "usage"
+	}
+	detail := &jsonout.ErrorRecord{Kind: kind, Message: err.Error()}
+	var conflict *syncer.ConflictError
+	if errors.As(err, &conflict) {
+		detail.Files = conflict.Files
+	}
+	var fixable *fixableError
+	if errors.As(err, &fixable) {
+		detail.Kind, detail.Fix = fixable.kind, fixable.fix
+	}
+	var uncommitted *syncer.UncommittedError
+	if errors.As(err, &uncommitted) {
+		detail.Files = uncommitted.Files
+	}
+	var leak *syncer.LeakError
+	if errors.As(err, &leak) {
+		detail.File, detail.Rule = leak.File, leak.Rule
+	}
+	return detail
 }
 
 // validate checks the repo it is pointed at, else the checkout it runs in, else the remembered
@@ -132,6 +274,10 @@ func (c *cli) validate(args []string) error {
 	m, err := manifest.Load(dir)
 	if err != nil {
 		return err
+	}
+	if c.jsonMode {
+		c.jsonData = map[string]any{"components": len(m.Components), "profiles": len(m.Profiles)}
+		return nil
 	}
 	_, err = fmt.Fprintf(c.out, "%s: %d components, %d profiles, ok\n", manifest.FileName, len(m.Components), len(m.Profiles))
 	return err

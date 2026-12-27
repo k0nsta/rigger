@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,31 +15,73 @@ import (
 	"golang.org/x/term"
 
 	"github.com/k0nsta/rigger/internal/action"
+	"github.com/k0nsta/rigger/internal/app"
 	"github.com/k0nsta/rigger/internal/engine"
 	"github.com/k0nsta/rigger/internal/repo"
 	"github.com/k0nsta/rigger/internal/sh"
+	"github.com/k0nsta/rigger/internal/syncflow"
 )
 
 func (c *cli) apply(ctx context.Context, args []string) error {
 	var f sessionFlags
 	var yes, dryRun bool
+	var answersRaw string
 	fs := newFlagSet("apply", c.err)
 	f.register(fs)
 	fs.BoolVar(&yes, "yes", false, "do not ask for confirmation")
 	fs.BoolVar(&dryRun, "dry-run", false, "show the plan and stop")
+	fs.StringVar(&answersRaw, "answers", "", "JSON answers for an apply round, or - for stdin")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if !yes && !dryRun && !c.isTTY {
+	if !yes && !dryRun && !c.isTTY && !c.jsonMode {
 		return errors.New("stdin is not a terminal: pass --yes to apply without asking")
 	}
 	in := bufio.NewReader(c.in)
+	answers := map[string]string{}
+	if answersRaw != "" {
+		var data []byte
+		if answersRaw == "-" {
+			var readErr error
+			data, readErr = io.ReadAll(c.in)
+			if readErr != nil {
+				return readErr
+			}
+		} else {
+			data = []byte(answersRaw)
+		}
+		if err := json.Unmarshal(data, &answers); err != nil || answers == nil {
+			return fmt.Errorf("--answers must be a JSON object of string values")
+		}
+	}
 
 	s, sel, err := f.open(c.home)
 	if err != nil {
 		return err
 	}
+	c.rememberSecrets(s)
+	if !dryRun {
+		lock, err := app.AcquireLock(ctx, s.Home, s.Repo)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = lock.Close() }()
+		binary, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		var overrides map[string]map[string]any
+		if s.HostFile != nil {
+			overrides = s.HostFile.Overrides
+		}
+		if err := registerFilter(ctx, s.Repo, s.Host, binary, overrides, s.Exec); err != nil {
+			return err
+		}
+	}
 	c.noteElsewhere(s)
+	if c.jsonMode {
+		s.PrepareJSONStatus(ctx, sel)
+	}
 	res, statuses, err := s.Plan(ctx, sel)
 	if err != nil {
 		return err
@@ -61,18 +104,43 @@ func (c *cli) apply(ctx context.Context, args []string) error {
 	}
 	if dryRun {
 		fmt.Fprintf(c.out, "\ndry run: %d component(s) would change\n", pending)
+		if c.jsonMode {
+			c.jsonData = applyJSONData(s, sel, statuses, true, pending, nil, nil)
+		}
 		return nil
 	}
 	if pending == 0 {
 		fmt.Fprintln(c.out, "\nnothing to do")
+		if c.jsonMode {
+			c.jsonData = applyJSONData(s, sel, statuses, false, 0, []string{}, nil)
+		}
 		return s.Save(sel)
 	}
-	if !yes && !c.confirm(in, fmt.Sprintf("\napply %d component(s)? [y/N] ", pending)) {
+	if !yes && !c.jsonMode && !c.confirm(in, fmt.Sprintf("\napply %d component(s)? [y/N] ", pending)) {
 		return errors.New("cancelled")
+	}
+	linkAnswers := &syncJSONAsker{answers: answers}
+	d := engine.Decisions{Running: processRunning(ctx, s.Exec), Adopt: map[string]bool{}, Leave: map[string]bool{}}
+	if s.HostFile != nil {
+		if c.jsonMode {
+			links := linkAnswers.DecideLinks(statuses, s.Home)
+			d.Adopt, d.Leave = links.Adopt, links.Leave
+			if err := linkAnswers.AnswerError(); err != nil {
+				need := err.(*syncNeedAnswers)
+				need.Step = "apply"
+				return need
+			}
+		} else {
+			linkDecisions := c.decideReplacedLinks(in, statuses, yes, s.Home)
+			d.Adopt, d.Leave = linkDecisions.Adopt, linkDecisions.Leave
+		}
 	}
 	logf, err := openRunLog(s.Home)
 	if err != nil {
 		return err
+	}
+	if c.jsonMode {
+		c.jsonLog = sh.Tilde(s.Home, logf.Name())
 	}
 	defer func() {
 		fmt.Fprintf(c.out, "log: %s\n", sh.Tilde(s.Home, logf.Name()))
@@ -81,19 +149,18 @@ func (c *cli) apply(ctx context.Context, args []string) error {
 	printStatuses(logf, statuses, res)
 	out := io.MultiWriter(c.out, logf)
 
-	stop, err := s.StartAskpass(c.terminalPassword)
+	tracker := &personTracker{flags: f}
+	stop, err := s.StartAskpass(c.sudoPassword(tracker))
 	if err != nil {
 		return err
 	}
 	defer stop()
 
-	d := engine.Decisions{Running: processRunning(ctx, s.Exec)}
-	if s.HostFile != nil {
-		linkDecisions := c.decideReplacedLinks(in, statuses, yes, s.Home)
-		d.Adopt, d.Leave = linkDecisions.Adopt, linkDecisions.Leave
-	}
 	printKeptSeeds(c.out, statuses)
 	outcomes := s.Engine.Apply(ctx, statuses, d, func(ev engine.Event) {
+		if c.jsonMode {
+			tracker.event(ev)
+		}
 		switch ev.Kind {
 		case engine.Started:
 			fmt.Fprintf(out, "\n==> %s\n", ev.Component)
@@ -107,6 +174,19 @@ func (c *cli) apply(ctx context.Context, args []string) error {
 	})
 	if err := s.Save(sel); err != nil {
 		return err
+	}
+	if c.jsonMode {
+		tracker.items = collectPerson(statuses, outcomes, tracker)
+		applied := make([]string, 0, len(outcomes))
+		for _, outcome := range outcomes {
+			if outcome.Kind == engine.Done {
+				applied = append(applied, outcome.Component)
+			}
+		}
+		c.jsonData = applyJSONData(s, sel, statuses, false, pending, applied, tracker.items)
+		if len(tracker.items) > 0 && ctx.Err() == nil {
+			return syncflow.PersonRequired{}
+		}
 	}
 	var failed, skipped []string
 	for _, o := range outcomes {
@@ -125,6 +205,25 @@ func (c *cli) apply(ctx context.Context, args []string) error {
 	}
 	fmt.Fprintf(out, "\ndone: %d component(s); host file hosts/%s.yaml updated\n", len(outcomes), s.Host)
 	return nil
+}
+
+func applyJSONData(s *app.Session, sel app.Selection, statuses []engine.ComponentStatus, dryRun bool, pending int, applied []string, person []syncflow.PersonItem) map[string]any {
+	components := make([]map[string]any, 0, len(statuses))
+	for _, cs := range statuses {
+		components = append(components, map[string]any{
+			"id": cs.ID(), "title": cs.Component.Title, "state": cs.State,
+			"summary": cs.Summary, "steps": append([]string{}, cs.Steps()...),
+		})
+	}
+	data := map[string]any{
+		"host": s.Host, "platform": s.Platform, "profile": sel.Profile,
+		"dry_run": dryRun, "pending": pending, "components": components,
+		"applied": jsonStrings(applied),
+	}
+	if len(person) > 0 {
+		data["person"] = person
+	}
+	return data
 }
 
 func (c *cli) confirm(in *bufio.Reader, prompt string) bool {
@@ -190,6 +289,15 @@ func printKeptSeeds(out io.Writer, statuses []engine.ComponentStatus) {
 			}
 		}
 	}
+}
+
+// sudoPassword picks the askpass server callback: under --json it refuses and marks the running
+// component, even on a terminal, because the caller waits for one record.
+func (c *cli) sudoPassword(tracker *personTracker) func(string) (string, bool) {
+	if c.jsonMode {
+		return tracker.refusePassword
+	}
+	return c.terminalPassword
 }
 
 // terminalPassword asks for the sudo password on the terminal (askpass server callback).

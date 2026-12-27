@@ -15,6 +15,7 @@ import (
 	"github.com/k0nsta/rigger/internal/app"
 	"github.com/k0nsta/rigger/internal/engine"
 	"github.com/k0nsta/rigger/internal/manifest"
+	"github.com/k0nsta/rigger/internal/repo"
 	"github.com/k0nsta/rigger/internal/sh"
 	"github.com/k0nsta/rigger/internal/state"
 )
@@ -32,10 +33,18 @@ func (c *cli) status(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	c.rememberSecrets(s)
+	if c.jsonMode {
+		s.PrepareJSONStatus(ctx, sel)
+	}
 	c.noteElsewhere(s)
 	res, statuses, err := s.Plan(ctx, sel)
 	if err != nil {
 		return err
+	}
+	if c.jsonMode {
+		c.jsonData = statusRecord(ctx, s, sel, statuses)
+		return nil
 	}
 	fmt.Fprintf(c.out, "%s · %s · profile %s · repo %s\n", s.Host, s.Platform, orNone(sel.Profile), sh.Tilde(s.Home, s.Repo))
 	printVars(c.out, s)
@@ -51,6 +60,47 @@ func (c *cli) status(ctx context.Context, args []string) error {
 		}
 	}
 	return nil
+}
+
+func statusRecord(ctx context.Context, s *app.Session, sel app.Selection, statuses []engine.ComponentStatus) map[string]any {
+	head, _ := repo.ReadHead(ctx, s.Exec, s.Repo)
+	var hostFile any
+	if hf := s.HostFile; hf != nil {
+		overrides := map[string][]string{}
+		for path, values := range hf.Overrides {
+			keys := make([]string, 0, len(values))
+			for key := range values {
+				keys = append(keys, key)
+			}
+			sort.Strings(keys)
+			overrides[path] = keys
+		}
+		hostFile = map[string]any{
+			"add": hf.Add, "remove": hf.Remove,
+			"exclude_packages": hf.ExcludePackages, "include_packages": hf.IncludePackages,
+			"ignore_packages": hf.IgnorePackages,
+			"overrides":       overrides,
+		}
+	}
+	components := make([]map[string]any, 0, len(statuses))
+	pending := 0
+	for _, cs := range statuses {
+		if !cs.Settled() && !cs.OfferOnly() {
+			pending++
+		}
+		components = append(components, map[string]any{
+			"id": cs.ID(), "title": cs.Component.Title, "group": cs.Component.Group,
+			"state": cs.State, "summary": cs.Summary,
+			"needed_by": cs.AddedBecause, "steps": append([]string{}, cs.Steps()...),
+		})
+	}
+	return map[string]any{
+		"host": s.Host, "platform": s.Platform, "repo": sh.Tilde(s.Home, s.Repo),
+		"branch":  map[string]any{"name": head.Branch, "default": head.Default, "off_default": head.OffDefault()},
+		"profile": sel.Profile, "profiles": s.Profiles(), "host_file": hostFile,
+		"components": components, "missing_secrets": append([]string{}, engine.MissingSecrets(statuses, s.Secrets)...),
+		"pending": pending,
+	}
 }
 
 func printVars(out io.Writer, s *app.Session) {

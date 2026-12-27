@@ -2,153 +2,668 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/k0nsta/rigger/internal/action"
 	"github.com/k0nsta/rigger/internal/app"
 	"github.com/k0nsta/rigger/internal/engine"
+	"github.com/k0nsta/rigger/internal/jsonkeys"
+	"github.com/k0nsta/rigger/internal/jsonout"
 	"github.com/k0nsta/rigger/internal/manifest"
 	"github.com/k0nsta/rigger/internal/repo"
 	"github.com/k0nsta/rigger/internal/sh"
 	"github.com/k0nsta/rigger/internal/state"
 	"github.com/k0nsta/rigger/internal/syncer"
+	"github.com/k0nsta/rigger/internal/syncflow"
 )
 
 func (c *cli) sync(ctx context.Context, args []string) error {
 	var f sessionFlags
 	var yes, noPush bool
+	var answersRaw string
 	fs := newFlagSet("sync", c.err)
 	f.register(fs)
 	fs.BoolVar(&yes, "yes", false, "commit every change and apply without asking")
 	fs.BoolVar(&noPush, "no-push", false, "commit and pull, but do not push")
+	fs.StringVar(&answersRaw, "answers", "", "JSON answers for a sync round, or - for stdin")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if !yes && !c.isTTY {
+	if !yes && !c.isTTY && !c.jsonMode {
 		return errors.New("stdin is not a terminal: pass --yes")
 	}
 	s, sel, err := f.open(c.home)
 	if err != nil {
 		return err
 	}
+	c.rememberSecrets(s)
+	lock, err := app.AcquireLock(ctx, s.Home, s.Repo)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Close() }()
 	c.noteElsewhere(s)
 	if s.HostFile == nil {
-		return fmt.Errorf("hosts/%s.yaml does not exist yet: run rigger (or rigger apply) on this machine first", s.Host)
+		return fmt.Errorf("hosts/%s.yaml %w: run rigger (or rigger apply) on this machine first", s.Host, app.ErrNoHost)
+	}
+	if rebaseInProgress(ctx, s.Exec, s.Repo) {
+		return syncer.ErrRebaseInProgress
+	}
+	if c.jsonMode {
+		logf, err := openRunLog(s.Home)
+		if err != nil {
+			return err
+		}
+		c.jsonLog = sh.Tilde(s.Home, logf.Name())
+		c.out = logf
+		defer func() { _ = logf.Close() }()
+	}
+	answers := map[string]string{}
+	if answersRaw != "" {
+		var data []byte
+		if answersRaw == "-" {
+			var e error
+			data, e = io.ReadAll(c.in)
+			if e != nil {
+				return e
+			}
+		} else {
+			data = []byte(answersRaw)
+		}
+		if err := json.Unmarshal(data, &answers); err != nil || answers == nil {
+			return fmt.Errorf("--answers must be a JSON object of string values")
+		}
 	}
 	// sync commits and pushes the checkout's branch: a session working on a feature branch
 	// in the live checkout must not get this machine's changes mixed into it
 	if head, err := repo.ReadHead(ctx, s.Exec, s.Repo); err == nil && head.OffDefault() {
-		return fmt.Errorf("%s, and sync would commit to it.\n%s", head.Problem(), head.Fix(s.Home))
+		return &fixableError{
+			kind: jsonout.KindOffDefaultBranch,
+			fix:  []string{fmt.Sprintf("git -C %s switch %s", sh.Tilde(s.Home, head.Dir), head.Default)},
+			err:  fmt.Errorf("%s, and sync would commit to it.\n%s", head.Problem(), head.Fix(s.Home)),
+		}
 	}
-	sy := &syncer.Syncer{Repo: s.Repo, Runner: s.Exec}
+	sy := &syncer.Syncer{Repo: s.Repo, Runner: s.Exec, Overrides: s.HostFile.Overrides}
+	binary, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := registerFilter(ctx, s.Repo, s.Host, binary, s.HostFile.Overrides, s.Exec); err != nil {
+		return err
+	}
 	in := bufio.NewReader(c.in)
-
-	retired := c.exportLayouts(ctx, s, sel, sy)
-	if err := c.dropRetiredLayouts(ctx, sy, retired, in, yes); err != nil {
-		return err
+	var asker syncflow.Asker = &syncPrompt{c: c, in: in, yes: yes}
+	if c.jsonMode {
+		asker = &syncJSONAsker{answers: answers, ctx: ctx, runner: s.Exec, repo: s.Repo}
 	}
-	if s.Platform == manifest.Darwin {
-		if err := c.handleStrays(ctx, s, sel, in, yes); err != nil {
-			return err
+	deps := &syncDependencies{c: c, flags: f, session: s, selection: sel, syncer: sy, in: in, yes: yes, noPush: noPush, skipLayouts: answersRaw != ""}
+	err = syncflow.Run(ctx, deps, asker, syncReporter{c: c})
+	if c.jsonMode {
+		c.jsonData = map[string]any{"applied": jsonStrings(deps.applied), "left": jsonStrings(deps.left), "dropped": jsonStrings(deps.dropped), "not_dropped": jsonStrings(deps.notDropped), "uncommitted": jsonStrings(deps.uncommitted), "pushed": deps.pushed, "ahead": deps.ahead}
+		if len(deps.person) > 0 {
+			c.jsonData["person"] = deps.person
 		}
 	}
+	return err
+}
 
-	changes, err := sy.Changes(ctx)
-	if err != nil {
-		return err
+func jsonStrings(values []string) []string {
+	if values == nil {
+		return []string{}
 	}
-	var linkSources []string
-	for _, component := range s.Manifest.Components {
-		for _, link := range component.Links {
-			linkSources = append(linkSources, action.NewLink(s.Engine.Env, link).Rel)
-		}
-	}
-	warnings, err := sy.HomePathWarnings(ctx, changes, linkSources, s.Home)
-	if err != nil {
-		return err
-	}
-	for _, warning := range warnings {
-		fmt.Fprintf(c.out, "warning: %s\n", warning)
-	}
-	files := c.pickFiles(changes, in, yes)
-	committed, err := sy.Commit(ctx, s.Host, files)
-	if err != nil {
-		return err
-	}
-	if len(committed) > 0 {
-		fmt.Fprintf(c.out, "committed %d file(s)\n", len(committed))
-	}
-	if gone := len(files) - len(committed); gone > 0 {
-		fmt.Fprintf(c.out, "%d picked file(s) have no change any more (committed meanwhile, maybe by another session): nothing to commit for them\n", gone)
-	}
+	return values
+}
 
-	fmt.Fprintln(c.out, "pulling…")
-	if err := c.pull(ctx, sy, in, yes); err != nil {
-		if errors.Is(err, syncer.ErrConflict) {
-			return fmt.Errorf("%w\nresolve it by hand:\n%s", err, conflictFix(sh.Tilde(s.Home, s.Repo)))
-		}
-		if errors.Is(err, syncer.ErrUncommitted) {
-			return fmt.Errorf("%w\n  run rigger sync again and either pick them to commit your edit, or drop your edit when it asks", err)
-		}
-		return err
-	}
-
-	// other machines may have added links, packages or changed seed templates
-	s, sel, err = f.open(c.home)
-	if err != nil {
-		return err
-	}
-	failed, skipped, err := c.applyFromRepo(ctx, s, sel, sy, in, yes)
-	if err != nil {
-		return err
-	}
-
-	if noPush {
-		fmt.Fprintln(c.out, "not pushed (--no-push)")
-		return syncNotFinished(failed, skipped)
-	}
-	if sy.Ahead(ctx) > 0 {
-		fmt.Fprintln(c.out, "pushing…")
-		if err := sy.Push(ctx); err != nil {
-			if notFinished := syncNotFinished(failed, skipped); notFinished != nil {
-				return fmt.Errorf("%w; %v", err, notFinished)
+func rebaseInProgress(ctx context.Context, runner syncer.Runner, repoDir string) bool {
+	for _, name := range []string{"rebase-merge", "rebase-apply"} {
+		res, err := runner.Run(ctx, sh.Cmd{Path: "git", Args: []string{"-C", repoDir, "rev-parse", "--git-path", name}})
+		if err == nil && res.Code == 0 {
+			p := strings.TrimSpace(res.Output)
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(repoDir, p)
 			}
-			return err
+			if _, err := os.Stat(p); err == nil {
+				return true
+			}
 		}
 	}
-	if err := syncNotFinished(failed, skipped); err != nil {
+	return false
+}
+
+type syncPrompt struct {
+	c   *cli
+	in  *bufio.Reader
+	yes bool
+}
+
+func (a *syncPrompt) DecideRetired(r syncflow.Retired, files []syncer.Change) bool {
+	prompt := fmt.Sprintf("  drop this machine's %d changed snapshot file(s) in %s? the app's own files stay as they are [Y/n] ", len(files), r.Dir)
+	return a.yes || a.c.confirmDefault(a.in, prompt, true)
+}
+func (a *syncPrompt) DecideStrays(prompt string, brewfiles int) (answer string, all, ok bool) {
+	return a.c.askStray(a.in, prompt, brewfiles)
+}
+func (a *syncPrompt) DecideFiles(changes []syncer.Change) (commit, skip []string) {
+	commit = a.c.pickFiles(changes, a.in, a.yes)
+	picked := map[string]bool{}
+	for _, f := range commit {
+		picked[f] = true
+	}
+	for _, ch := range changes {
+		if !picked[ch.Path] {
+			skip = append(skip, ch.Path)
+		}
+	}
+	return commit, skip
+}
+func (a *syncPrompt) DecideKeys(questions []syncflow.KeyQuestion) []syncflow.KeyDecision {
+	var out []syncflow.KeyDecision
+	for _, q := range questions {
+		fmt.Fprintf(a.c.out, "%s: %s is %s here, %s in the repo (%s)\n", q.Path, q.Key, q.Value, q.RepoValue, q.Reason)
+		keep := a.yes || a.keepKeyDefault(a.in)
+		out = append(out, syncflow.KeyDecision{Path: q.Path, Key: q.Key, Keep: keep})
+	}
+	return out
+}
+
+func (a *syncPrompt) keepKeyDefault(in *bufio.Reader) bool {
+	for {
+		fmt.Fprint(a.c.out, "  keep it for this machine, or share it? [K/s] ")
+		line, err := in.ReadString('\n')
+		answer := strings.ToLower(strings.TrimSpace(line))
+		if err != nil && line == "" {
+			fmt.Fprintln(a.c.out)
+			return true
+		}
+		switch answer {
+		case "", "k", "keep":
+			return true
+		case "s", "share":
+			return false
+		default:
+			fmt.Fprintln(a.c.out, "  answer k (keep) or s (share)")
+		}
+	}
+}
+func (a *syncPrompt) DecideClash(files []string) []string {
+	if a.c.confirm(a.in, "drop your edits to them and take the repo's version? [y/N] ") {
+		return files
+	}
+	return nil
+}
+func (a *syncPrompt) DecideIncoming(pending []engine.ComponentStatus) (apply []engine.ComponentStatus, drop []int) {
+	return a.c.askApply(a.in, pending)
+}
+
+type syncReporter struct{ c *cli }
+
+func (r syncReporter) Step(s string)         { fmt.Fprintln(r.c.out, s) }
+func (r syncReporter) Line(s string)         { fmt.Fprintln(r.c.out, s) }
+func (r syncReporter) Event(ev engine.Event) { r.c.printEvent(ev) }
+
+type syncDependencies struct {
+	c                                               *cli
+	flags                                           sessionFlags
+	session                                         *app.Session
+	selection                                       app.Selection
+	syncer                                          *syncer.Syncer
+	in                                              *bufio.Reader
+	yes, noPush                                     bool
+	skipLayouts                                     bool
+	applied, left, dropped, notDropped, uncommitted []string
+	pushed                                          bool
+	ahead                                           int
+	person                                          []syncflow.PersonItem
+}
+
+func (d *syncDependencies) PersonItems() []syncflow.PersonItem { return d.person }
+
+func (d *syncDependencies) RecordUncommitted(files []string) {
+	d.uncommitted = append(d.uncommitted, files...)
+}
+
+func (d *syncDependencies) ExportLayouts(ctx context.Context) []syncflow.Retired {
+	old := d.c.exportLayoutsMode(ctx, d.session, d.selection, d.syncer, !d.skipLayouts)
+	retired := make([]syncflow.Retired, 0, len(old))
+	for _, r := range old {
+		retired = append(retired, syncflow.Retired{Name: r.name, Dir: r.dir})
+	}
+	return retired
+}
+func (d *syncDependencies) DropRetired(ctx context.Context, retired []syncflow.Retired, asker syncflow.Asker) error {
+	old := make([]retiredLayouts, 0, len(retired))
+	for _, r := range retired {
+		old = append(old, retiredLayouts{name: r.Name, dir: r.Dir})
+	}
+	return d.c.dropRetiredLayoutsWithAsker(ctx, d.syncer, old, asker)
+}
+func (d *syncDependencies) HandleStrays(ctx context.Context, asker syncflow.Asker) error {
+	if d.session.Platform != manifest.Darwin {
+		return nil
+	}
+	return d.c.handleStraysWithAsker(ctx, d.session, d.selection, asker, d.yes)
+}
+func (d *syncDependencies) Changes(ctx context.Context) ([]syncer.Change, error) {
+	if err := d.restatOwned(ctx); err != nil {
+		return nil, err
+	}
+	return d.syncer.Changes(ctx)
+}
+func (d *syncDependencies) restatOwned(ctx context.Context) error {
+	if d.session.HostFile == nil {
+		return nil
+	}
+	var paths []string
+	for path := range d.session.HostFile.Overrides {
+		paths = append(paths, path)
+	}
+	return d.syncer.RestatOwned(ctx, paths)
+}
+func (d *syncDependencies) Warnings(ctx context.Context, changes []syncer.Change) ([]string, error) {
+	var sources []string
+	for _, component := range d.session.Manifest.Components {
+		for _, link := range component.Links {
+			sources = append(sources, action.NewLink(d.session.Engine.Env, link).Rel)
+		}
+	}
+	return d.syncer.HomePathWarnings(ctx, changes, sources, d.session.Home)
+}
+func (d *syncDependencies) Commit(ctx context.Context, files []string) ([]string, error) {
+	return d.syncer.Commit(ctx, d.session.Host, files)
+}
+func (d *syncDependencies) KeyQuestions(ctx context.Context, changes []syncer.Change) ([]syncflow.KeyQuestion, error) {
+	var out []syncflow.KeyQuestion
+	for _, change := range changes {
+		if !strings.HasSuffix(change.Path, ".json") || change.State() == "deleted" || !d.linkOwnsPath(change.Path) {
+			continue
+		}
+		live, err := os.ReadFile(filepath.Join(d.session.Repo, filepath.FromSlash(change.Path)))
+		if err != nil || !json.Valid(live) {
+			continue
+		}
+		head, err := d.session.Exec.Run(ctx, sh.Cmd{Path: "git", Args: []string{"-C", d.session.Repo, "show", "HEAD:" + change.Path}})
+		if err != nil || !json.Valid([]byte(head.Output)) {
+			continue
+		}
+		var current, previous any
+		if json.Unmarshal(live, &current) != nil || json.Unmarshal([]byte(head.Output), &previous) != nil {
+			continue
+		}
+		values := flattenJSON(current, "")
+		oldValues := flattenJSON(previous, "")
+		keys := make([]string, 0, len(values))
+		for key := range values {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			if bytes.Equal(bytes.TrimSpace(values[key]), bytes.TrimSpace(oldValues[key])) {
+				continue
+			}
+			if d.session.HostFile.Overrides[change.Path] != nil {
+				if _, owned := d.session.HostFile.Overrides[change.Path][key]; owned {
+					continue
+				}
+			}
+			if d.session.Local.SharedKeys[change.Path] != nil && contains(d.session.Local.SharedKeys[change.Path], key) {
+				continue
+			}
+			reason := ""
+			v := string(values[key])
+			if strings.Contains(v, d.session.Home) {
+				reason = "contains this machine's home path"
+			}
+			if reason == "" && strings.Contains(v, d.session.Host) {
+				reason = "contains this machine's host name"
+			}
+			if reason == "" && hostOwnsKey(d.session.Repo, d.session.Host, change.Path, key) {
+				reason = "another machine owns this key"
+			}
+			if reason == "" && (key == "model" || key == "effortLevel") {
+				reason = "known per-machine setting"
+			}
+			if reason == "" {
+				continue
+			}
+			value, repoValue := scrubKeyValue(v, d.session.Home, d.session.Host), scrubKeyValue(string(oldValues[key]), d.session.Home, d.session.Host)
+			if key == "env" || strings.HasPrefix(key, "env.") {
+				value, repoValue = "<redacted>", "<redacted>"
+			}
+			out = append(out, syncflow.KeyQuestion{Path: change.Path, Key: key, Value: value, RepoValue: repoValue, Reason: reason})
+		}
+	}
+	return out, nil
+}
+
+func (d *syncDependencies) linkOwnsPath(repoPath string) bool {
+	if d.session.Manifest == nil {
+		return true
+	}
+	repoPath = filepath.Clean(filepath.FromSlash(repoPath))
+	for _, component := range d.session.Manifest.Components {
+		for _, link := range component.Links {
+			root := filepath.Clean(filepath.FromSlash(action.NewLink(d.session.Engine.Env, link).Rel))
+			if rel, err := filepath.Rel(root, repoPath); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+func (d *syncDependencies) KeepKey(ctx context.Context, q syncflow.KeyQuestion) error {
+	data, err := os.ReadFile(filepath.Join(d.session.Repo, filepath.FromSlash(q.Path)))
+	if err != nil {
 		return err
 	}
-	fmt.Fprintln(c.out, "in sync")
+	v, found, err := jsonkeys.Get(data, q.Key)
+	if err != nil || !found {
+		return err
+	}
+	var value any
+	if err = json.Unmarshal(v, &value); err != nil {
+		return err
+	}
+	hf := d.session.HostFile
+	if hf.Overrides == nil {
+		hf.Overrides = map[string]map[string]any{}
+	}
+	if hf.Overrides[q.Path] == nil {
+		hf.Overrides[q.Path] = map[string]any{}
+	}
+	hf.Overrides[q.Path][q.Key] = value
+	if err = hf.Save(state.HostPath(d.session.Repo, d.session.Host)); err != nil {
+		return err
+	}
+	d.syncer.Overrides = hf.Overrides
+	bin, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err = registerFilter(ctx, d.session.Repo, d.session.Host, bin, hf.Overrides, d.session.Exec); err != nil {
+		return err
+	}
+	_, err = d.syncer.Commit(ctx, d.session.Host, []string{filepath.ToSlash(filepath.Join("hosts", d.session.Host+".yaml"))})
+	return err
+}
+func (d *syncDependencies) ShareKey(_ context.Context, q syncflow.KeyQuestion) error {
+	keys := d.session.Local.SharedKeys[q.Path]
+	if !contains(keys, q.Key) {
+		keys = append(keys, q.Key)
+		sort.Strings(keys)
+		d.session.Local.SharedKeys[q.Path] = keys
+	}
+	return d.session.Local.Save(d.session.LocalPath)
+}
+func flattenJSON(v any, prefix string) map[string]json.RawMessage {
+	out := map[string]json.RawMessage{}
+	if obj, ok := v.(map[string]any); ok {
+		for k, value := range obj {
+			escaped := strings.ReplaceAll(strings.ReplaceAll(k, "\\", "\\\\"), ".", "\\.")
+			next := escaped
+			if prefix != "" {
+				next = prefix + "." + escaped
+			}
+			for p, b := range flattenJSON(value, next) {
+				out[p] = b
+			}
+		}
+		return out
+	}
+	b, _ := json.Marshal(v)
+	out[prefix] = b
+	return out
+}
+func hostOwnsKey(repoDir, currentHost, path, key string) bool {
+	entries, err := os.ReadDir(filepath.Join(repoDir, "hosts"))
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".yaml") {
+			continue
+		}
+		if strings.TrimSuffix(entry.Name(), ".yaml") == currentHost {
+			continue
+		}
+		hf, err := state.LoadHost(filepath.Join(repoDir, "hosts", entry.Name()))
+		if err == nil && hf != nil {
+			if _, ok := hf.Overrides[path][key]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+func scrubKeyValue(value, home, host string) string {
+	value = strings.ReplaceAll(value, home, "<home>")
+	value = strings.ReplaceAll(value, host, "<host>")
+	if strings.Contains(value, "\"env\"") {
+		return "<redacted>"
+	}
+	return value
+}
+func contains(values []string, value string) bool {
+	for _, item := range values {
+		if item == value {
+			return true
+		}
+	}
+	return false
+}
+func (d *syncDependencies) CheckClash(ctx context.Context, asker syncflow.Asker) error {
+	dirty, err := gitPathList(ctx, d.session.Exec, d.session.Repo, "diff", "--name-only", "-z", "HEAD")
+	if err != nil || len(dirty) == 0 {
+		return err
+	}
+	if err := d.syncer.Fetch(ctx); err != nil {
+		return err
+	}
+	upstream, err := gitPathList(ctx, d.session.Exec, d.session.Repo, "diff", "--name-only", "-z", "HEAD...@{u}")
+	if err != nil {
+		return err
+	}
+	remote := map[string]bool{}
+	for _, file := range upstream {
+		remote[file] = true
+	}
+	var clashes []string
+	for _, file := range dirty {
+		if remote[file] {
+			clashes = append(clashes, file)
+		}
+	}
+	if len(clashes) == 0 {
+		return nil
+	}
+	clashErr := &syncer.UncommittedError{Files: clashes}
+	if d.yes {
+		return clashErr
+	}
+	fmt.Fprintf(d.c.out, "%v\n", clashErr)
+	drop := map[string]bool{}
+	for _, file := range asker.DecideClash(clashes) {
+		drop[file] = true
+	}
+	// an open question stops the round before any edit is dropped
+	if stop, ok := asker.(syncflow.AnswerStopper); ok && stop.AnswerError() != nil {
+		return stop.AnswerError()
+	}
+	if err := d.discardClashes(ctx, drop); err != nil {
+		return err
+	}
+	var kept []string
+	for _, file := range clashes {
+		if !drop[file] {
+			kept = append(kept, file)
+		}
+	}
+	if len(kept) > 0 {
+		return fmt.Errorf("%w: sync stopped, your edits are kept\n  run rigger sync again and either pick them to commit your edit, or drop your edit when it asks", &syncer.UncommittedError{Files: kept})
+	}
 	return nil
 }
 
-func syncNotFinished(failed, skipped []string) error {
-	if len(failed)+len(skipped) == 0 {
+// discardClashes drops the local edits to the picked files.
+func (d *syncDependencies) discardClashes(ctx context.Context, drop map[string]bool) error {
+	if len(drop) == 0 {
 		return nil
 	}
-	return fmt.Errorf("not finished: failed [%s], skipped [%s]", strings.Join(failed, ", "), strings.Join(skipped, ", "))
+	changes, err := d.syncer.Changes(ctx)
+	if err != nil {
+		return err
+	}
+	var discard []syncer.Change
+	for _, change := range changes {
+		if drop[change.Path] {
+			discard = append(discard, change)
+		}
+	}
+	if err := d.syncer.Discard(ctx, discard); err != nil {
+		return err
+	}
+	fmt.Fprintf(d.c.out, "dropped your edits to %d file(s)\n", len(discard))
+	return nil
+}
+
+func (d *syncDependencies) Pull(ctx context.Context, _ syncflow.Asker) error {
+	if err := d.captureLiveOverrides(ctx); err != nil {
+		return err
+	}
+	if err := d.restatOwned(ctx); err != nil {
+		return err
+	}
+	err := d.syncer.Pull(ctx)
+	if errors.Is(err, syncer.ErrConflict) {
+		dir := sh.Tilde(d.session.Home, d.session.Repo)
+		return &fixableError{
+			kind: jsonout.KindConflict,
+			fix:  []string{"git -C " + dir + " pull --rebase", "git -C " + dir + " add <file>", "git -C " + dir + " rebase --continue", "rigger sync"},
+			err:  fmt.Errorf("%w\nresolve it by hand:\n%s", err, conflictFix(dir)),
+		}
+	}
+	if errors.Is(err, syncer.ErrUncommitted) {
+		return fmt.Errorf("%w\n  run rigger sync again and either pick them to commit your edit, or drop your edit when it asks", err)
+	}
+	return err
+}
+func (d *syncDependencies) captureLiveOverrides(ctx context.Context) error {
+	hf := d.session.HostFile
+	if hf == nil || len(hf.Overrides) == 0 {
+		return nil
+	}
+	changed := false
+	for _, component := range d.session.Manifest.Components {
+		for _, link := range component.Links {
+			resolved := action.NewLink(d.session.Engine.Env, link)
+			root := filepath.Clean(filepath.FromSlash(resolved.Rel))
+			for path, owned := range hf.Overrides {
+				rel, relErr := filepath.Rel(root, filepath.Clean(filepath.FromSlash(path)))
+				if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || len(owned) == 0 {
+					continue
+				}
+				livePath := resolved.Dst
+				if rel != "." {
+					livePath = filepath.Join(livePath, rel)
+				}
+				data, err := os.ReadFile(livePath)
+				if err != nil || !json.Valid(data) {
+					continue
+				}
+				for key, old := range owned {
+					raw, found, err := jsonkeys.Get(data, key)
+					if err != nil || !found {
+						continue
+					}
+					var value any
+					if json.Unmarshal(raw, &value) != nil {
+						continue
+					}
+					before, _ := json.Marshal(old)
+					after, _ := json.Marshal(value)
+					if !bytes.Equal(before, after) {
+						owned[key] = value
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if err := hf.Save(state.HostPath(d.session.Repo, d.session.Host)); err != nil {
+		return err
+	}
+	d.syncer.Overrides = hf.Overrides
+	bin, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err = registerFilter(ctx, d.session.Repo, d.session.Host, bin, hf.Overrides, d.session.Exec); err != nil {
+		return err
+	}
+	_, err = d.syncer.Commit(ctx, d.session.Host, []string{filepath.ToSlash(filepath.Join("hosts", d.session.Host+".yaml"))})
+	return err
+}
+func (d *syncDependencies) ApplyIncoming(ctx context.Context, asker syncflow.Asker, _ syncflow.Reporter) ([]string, []string, error) {
+	s, sel, err := d.flags.open(d.c.home)
+	if err != nil {
+		return nil, nil, err
+	}
+	d.c.rememberSecrets(s)
+	if d.c.jsonMode {
+		s.PrepareJSONStatus(ctx, sel)
+	}
+	tracker := &personTracker{flags: d.flags}
+	failed, skipped, err := d.c.applyFromRepoWithAsker(ctx, s, sel, d.syncer, d.in, asker, d.yes, tracker)
+	d.left = append(d.left, skipped...)
+	d.applied = append(d.applied, tracker.applied...)
+	if jsonAsker, ok := asker.(*syncJSONAsker); ok {
+		d.dropped = append(d.dropped, jsonAsker.dropped...)
+		d.notDropped = append(d.notDropped, jsonAsker.notDropped...)
+	}
+	d.person = tracker.items
+	return failed, skipped, err
+}
+func (d *syncDependencies) NoPush() bool { return d.noPush }
+func (d *syncDependencies) Ahead(ctx context.Context) int {
+	d.ahead = d.syncer.Ahead(ctx)
+	return d.ahead
+}
+func (d *syncDependencies) Push(ctx context.Context) error {
+	if err := d.syncer.Push(ctx); err != nil {
+		return err
+	}
+	d.pushed = true
+	d.ahead = d.syncer.Ahead(ctx)
+	return nil
 }
 
 // applyFromRepo lists what the pulled repo would change here and why each component is
 // picked, applies the chosen ones, and lets the others be dropped from this host for good.
-func (c *cli) applyFromRepo(ctx context.Context, s *app.Session, sel app.Selection, sy *syncer.Syncer, in *bufio.Reader, yes bool) (failed, skipped []string, err error) {
+func (c *cli) applyFromRepoWithAsker(ctx context.Context, s *app.Session, sel app.Selection, sy *syncer.Syncer, in *bufio.Reader, asker syncflow.Asker, yes bool, tracker *personTracker) (failed, skipped []string, err error) {
 	res, statuses, err := s.Plan(ctx, sel)
 	if err != nil {
 		return nil, nil, err
 	}
 	var waitingSecrets []string
+	secretStatuses := map[string]engine.ComponentStatus{}
 	var pending []engine.ComponentStatus
 	for _, cs := range statuses {
 		if cs.State == action.NeedsSecret {
 			waitingSecrets = append(waitingSecrets, cs.ID())
+			secretStatuses[cs.ID()] = cs
 		} else if !cs.Settled() && !cs.OfferOnly() {
 			pending = append(pending, cs)
 		}
@@ -159,30 +674,42 @@ func (c *cli) applyFromRepo(ctx context.Context, s *app.Session, sel app.Selecti
 			fmt.Fprint(c.out, missingSecrets(s.Home, missing, "components needing them are skipped"))
 		}
 	}
-	if len(pending) == 0 {
+	if len(pending) == 0 && len(secretStatuses) == 0 {
 		return nil, nil, nil
 	}
-	fmt.Fprintf(c.out, "\n%d component(s) to apply from the repo:\n", len(pending))
-	tw := tabwriter.NewWriter(c.out, 0, 0, 2, ' ', 0)
+	if len(pending) > 0 {
+		fmt.Fprintf(c.out, "\n%d component(s) to apply from the repo:\n", len(pending))
+	}
 	for i, cs := range pending {
 		why := s.Origin(sel, res, cs.ID())
-		if why != "" {
-			why = "(" + why + ")"
+		fmt.Fprintf(c.out, "  [%d] %s (%s)\n", i+1, cs.ID(), cs.State)
+		for _, step := range cs.Steps() {
+			fmt.Fprintf(c.out, "      %s\n", step)
 		}
-		fmt.Fprintf(tw, "  [%d] %s\t%s\t%s\t%s\n", i+1, cs.ID(), cs.State, cs.Summary, why)
+		if why != "" {
+			fmt.Fprintf(c.out, "      %s\n", why)
+		}
 	}
-	_ = tw.Flush()
 
 	apply := pending
 	if !yes {
 		var drop []int
-		apply, drop = c.askApply(in, pending)
+		apply, drop = asker.DecideIncoming(pending)
+		if stop, ok := asker.(syncflow.AnswerStopper); ok && stop.AnswerError() != nil {
+			return nil, nil, stop.AnswerError()
+		}
 		var dropped []string
 		for _, i := range drop {
 			id := pending[i].ID()
 			if err := s.DropFromHost(id); err != nil {
+				if recorder, ok := asker.(interface{ RecordDrop(string, bool) }); ok {
+					recorder.RecordDrop(id, false)
+				}
 				fmt.Fprintf(c.out, "  %s stays: %v\n", id, err)
 				continue
+			}
+			if recorder, ok := asker.(interface{ RecordDrop(string, bool) }); ok {
+				recorder.RecordDrop(id, true)
 			}
 			dropped = append(dropped, id)
 		}
@@ -194,29 +721,60 @@ func (c *cli) applyFromRepo(ctx context.Context, s *app.Session, sel app.Selecti
 			}
 		}
 	}
-	if len(apply) == 0 {
+	if len(apply) == 0 && len(secretStatuses) == 0 {
 		return nil, nil, nil
 	}
+	selected := map[string]bool{}
+	for _, cs := range apply {
+		selected[cs.ID()] = true
+	}
+	for id := range secretStatuses {
+		selected[id] = true
+	}
+	applyStatuses := make([]engine.ComponentStatus, 0, len(selected))
+	for _, cs := range statuses {
+		if selected[cs.ID()] {
+			applyStatuses = append(applyStatuses, cs)
+		}
+	}
 
-	stop, err := s.StartAskpass(c.terminalPassword)
+	var d engine.Decisions
+	if jsonAsker, ok := asker.(*syncJSONAsker); ok {
+		d = jsonAsker.DecideLinks(applyStatuses, s.Home)
+		if err := jsonAsker.AnswerError(); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		d = c.decideReplacedLinks(in, applyStatuses, yes, s.Home)
+	}
+	stop, err := s.StartAskpass(c.sudoPassword(tracker))
 	if err != nil {
 		return nil, nil, err
 	}
 	defer stop()
-	d := c.decideReplacedLinks(in, apply, yes, s.Home)
 	d.Running = processRunning(ctx, s.Exec)
-	printKeptSeeds(c.out, apply)
-	outcomes := s.Engine.Apply(ctx, apply, d, c.printEvent)
+	printKeptSeeds(c.out, applyStatuses)
+	outcomes := s.Engine.Apply(ctx, applyStatuses, d, func(ev engine.Event) {
+		if c.jsonMode {
+			tracker.event(ev)
+		}
+		c.printEvent(ev)
+	})
 	if err := s.Local.Save(s.LocalPath); err != nil {
 		return nil, nil, err
 	}
 	for _, o := range outcomes {
 		switch o.Kind {
+		case engine.Done:
+			tracker.applied = append(tracker.applied, o.Component)
 		case engine.Failed:
 			failed = append(failed, o.Component)
 		case engine.Skipped:
 			skipped = append(skipped, o.Component)
 		}
+	}
+	if c.jsonMode {
+		tracker.items = collectPerson(applyStatuses, outcomes, tracker)
 	}
 	return failed, skipped, nil
 }
@@ -345,37 +903,21 @@ func (c *cli) printEvent(ev engine.Event) {
 	}
 }
 
-// pull pulls, and when files left out of the commit also changed on the remote, offers to drop
-// the local edits to them (default no: they are the person's edits) and pulls again.
-func (c *cli) pull(ctx context.Context, sy *syncer.Syncer, in *bufio.Reader, yes bool) error {
-	err := sy.Pull(ctx)
-	var both *syncer.UncommittedError
-	if yes || !errors.As(err, &both) {
-		return err
+func gitPathList(ctx context.Context, exec *sh.Exec, repo string, args ...string) ([]string, error) {
+	result, err := exec.Run(ctx, sh.Cmd{Path: "git", Args: append([]string{"-C", repo}, args...), SplitStdout: true})
+	if err != nil {
+		return nil, err
 	}
-	fmt.Fprintf(c.out, "%v\n", err)
-	if !c.confirm(in, "drop your edits to them and take the repo's version? [y/N] ") {
-		return fmt.Errorf("%w: sync stopped, your edits are kept", syncer.ErrUncommitted)
+	if result.Code != 0 {
+		return nil, fmt.Errorf("git %s: %s", strings.Join(args, " "), result.Output)
 	}
-	changes, cerr := sy.Changes(ctx)
-	if cerr != nil {
-		return cerr
-	}
-	drop := map[string]bool{}
-	for _, f := range both.Files {
-		drop[f] = true
-	}
-	var discard []syncer.Change
-	for _, ch := range changes {
-		if drop[ch.Path] {
-			discard = append(discard, ch)
+	var paths []string
+	for _, item := range strings.Split(result.Stdout, "\x00") {
+		if item != "" {
+			paths = append(paths, item)
 		}
 	}
-	if err := sy.Discard(ctx, discard); err != nil {
-		return err
-	}
-	fmt.Fprintf(c.out, "dropped your edits to %d file(s)\n", len(discard))
-	return sy.Pull(ctx)
+	return paths, nil
 }
 
 // retiredLayouts is a layouts component this checkout still has but the remote's manifest
@@ -389,7 +931,7 @@ type retiredLayouts struct {
 // remote removed since this checkout last agreed with it is not exported: its snapshot would
 // only clash with the pull that deletes it. Those are returned. A component that is new or moved
 // only here is exported; without an answer from the remote every component is exported as before.
-func (c *cli) exportLayouts(ctx context.Context, s *app.Session, sel app.Selection, sy *syncer.Syncer) []retiredLayouts {
+func (c *cli) exportLayoutsMode(ctx context.Context, s *app.Session, sel app.Selection, sy *syncer.Syncer, export bool) []retiredLayouts {
 	res, err := s.Manifest.Resolve(s.Platform, sel.Picked)
 	if err != nil {
 		return nil
@@ -418,6 +960,9 @@ func (c *cli) exportLayouts(ctx context.Context, s *app.Session, sel app.Selecti
 			continue
 		}
 		l := action.NewLayouts(s.Engine.Env, *comp.Layouts)
+		if !export {
+			continue
+		}
 		if n, err := l.Export(s.Home, s.Host); err != nil {
 			fmt.Fprintf(c.out, "warning: layouts of %s not exported: %v\n", id, err)
 		} else if n > 0 {
@@ -458,7 +1003,7 @@ func parseManifest(data []byte, ok bool) *manifest.Manifest {
 
 // dropRetiredLayouts offers to drop this host's leftover snapshot files of layouts components
 // the remote removed (default yes: they are exports of the app's state, which stays as it is).
-func (c *cli) dropRetiredLayouts(ctx context.Context, sy *syncer.Syncer, retired []retiredLayouts, in *bufio.Reader, yes bool) error {
+func (c *cli) dropRetiredLayoutsWithAsker(ctx context.Context, sy *syncer.Syncer, retired []retiredLayouts, asker syncflow.Asker) error {
 	if len(retired) == 0 {
 		return nil
 	}
@@ -477,9 +1022,11 @@ func (c *cli) dropRetiredLayouts(ctx context.Context, sy *syncer.Syncer, retired
 		if len(left) == 0 {
 			continue
 		}
-		prompt := fmt.Sprintf("  drop this machine's %d changed snapshot file(s) in %s? the app's own files stay as they are [Y/n] ", len(left), r.dir)
-		if !yes && !c.confirmDefault(in, prompt, true) {
+		if !asker.DecideRetired(syncflow.Retired{Name: r.name, Dir: r.dir}, left) {
 			continue
+		}
+		if stop, ok := asker.(syncflow.AnswerStopper); ok && stop.AnswerError() != nil {
+			return stop.AnswerError()
 		}
 		if err := sy.Discard(ctx, left); err != nil {
 			return err
@@ -498,6 +1045,10 @@ func (c *cli) warnHead(ctx context.Context, s *app.Session) {
 
 // handleStrays offers to add Homebrew packages installed outside any Brewfile.
 func (c *cli) handleStrays(ctx context.Context, s *app.Session, sel app.Selection, in *bufio.Reader, yes bool) error {
+	return c.handleStraysWithAsker(ctx, s, sel, &syncPrompt{c: c, in: in, yes: yes}, yes)
+}
+
+func (c *cli) handleStraysWithAsker(ctx context.Context, s *app.Session, sel app.Selection, asker syncflow.Asker, yes bool) error {
 	var brewfiles []action.Brew
 	var names []string
 	var comps []*manifest.Component
@@ -539,7 +1090,8 @@ func (c *cli) handleStrays(ctx context.Context, s *app.Session, sel app.Selectio
 	}
 	last := len(brewfiles)
 	fmt.Fprintln(c.out, "\nFor each package, type where it goes:")
-	c.printTargets(s, sel, comps)
+	targets := strayTargets(s, sel, comps)
+	c.printTargets(s, comps, targets)
 	fmt.Fprintf(c.out, "  %-*s keep it on %s only (ignore_packages in %s)\n", targetPad, "i", s.Host, hostFile)
 	fmt.Fprintf(c.out, "  %-*s decide later; asked again on the next sync\n", targetPad, "enter")
 	fmt.Fprintf(c.out, "  %-*s a trailing * gives the rest the same answer\n\n", targetPad, "2*")
@@ -553,9 +1105,30 @@ func (c *cli) handleStrays(ctx context.Context, s *app.Session, sel app.Selectio
 			fmt.Fprintln(c.out, prompt+answer)
 		} else {
 			var ok bool
-			if answer, all, ok = c.askStray(in, prompt, len(brewfiles)); !ok {
+			if detailed, yes := asker.(interface {
+				DecideStray(syncer.Stray, []strayTarget) (string, bool)
+			}); yes {
+				var target string
+				target, ok = detailed.DecideStray(st, targets)
+				answer = ""
+				if target == "ignore" {
+					answer = "i"
+				}
+				for i, name := range names {
+					if name == target {
+						answer = strconv.Itoa(i + 1)
+						break
+					}
+				}
+			} else {
+				answer, all, ok = asker.DecideStrays(prompt, len(brewfiles))
+			}
+			if !ok {
 				break // input closed: leave the rest for later
 			}
+		}
+		if stop, ok := asker.(syncflow.AnswerStopper); ok && stop.AnswerError() != nil {
+			return stop.AnswerError()
 		}
 		switch answer {
 		case "":
@@ -592,7 +1165,33 @@ const targetPad = 6
 
 // printTargets lists the Brewfiles a stray can go to, with the profiles that install each one,
 // so picking a Brewfile reads as picking which machines get the package.
-func (c *cli) printTargets(s *app.Session, sel app.Selection, comps []*manifest.Component) {
+func (c *cli) printTargets(s *app.Session, comps []*manifest.Component, targets []strayTarget) {
+	fileW, titleW := 0, 0
+	for _, comp := range comps {
+		fileW = max(fileW, len(brewfileLabel(comp.Brewfile)))
+		titleW = max(titleW, len(comp.Name()))
+	}
+	for i, comp := range comps {
+		who := "no profile"
+		if len(targets[i].Profiles) > 0 {
+			who = strings.Join(targets[i].Profiles, ", ")
+		}
+		if !targets[i].Here {
+			who += fmt.Sprintf(" (not on %s)", s.Host)
+		}
+		fmt.Fprintf(c.out, "  %-*d %-*s  %-*s  → %s\n", targetPad, i+1, fileW, brewfileLabel(comp.Brewfile), titleW, comp.Name(), who)
+	}
+}
+
+// strayTarget is a Brewfile a stray can go to: the profiles that install it, and whether this
+// machine uses it.
+type strayTarget struct {
+	File     string
+	Profiles []string
+	Here     bool
+}
+
+func strayTargets(s *app.Session, sel app.Selection, comps []*manifest.Component) []strayTarget {
 	profiles, err := s.Manifest.ProfilesOf(s.Platform)
 	if err != nil {
 		profiles = nil // a broken profile only costs the hints; validate reports it
@@ -603,21 +1202,11 @@ func (c *cli) printTargets(s *app.Session, sel app.Selection, comps []*manifest.
 			here[id] = true
 		}
 	}
-	fileW, titleW := 0, 0
+	targets := make([]strayTarget, 0, len(comps))
 	for _, comp := range comps {
-		fileW = max(fileW, len(brewfileLabel(comp.Brewfile)))
-		titleW = max(titleW, len(comp.Name()))
+		targets = append(targets, strayTarget{File: comp.Brewfile, Profiles: profiles[comp.ID], Here: here[comp.ID]})
 	}
-	for i, comp := range comps {
-		who := "no profile"
-		if ps := profiles[comp.ID]; len(ps) > 0 {
-			who = strings.Join(ps, ", ")
-		}
-		if !here[comp.ID] {
-			who += fmt.Sprintf(" (not on %s)", s.Host)
-		}
-		fmt.Fprintf(c.out, "  %-*d %-*s  %-*s  → %s\n", targetPad, i+1, fileW, brewfileLabel(comp.Brewfile), titleW, comp.Name(), who)
-	}
+	return targets
 }
 
 // brewfileLabel shortens brew/dev.Brewfile to dev.

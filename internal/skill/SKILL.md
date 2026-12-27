@@ -26,7 +26,7 @@ Edit in place and leave committing to `rigger sync` (it commits, pulls with reba
 
 ## New config or package
 
-A new config: copy it into the repo, add a `links:` (or `seeds:`) entry to a component, run `rigger validate .`, then the person runs `rigger apply`. A package: add a line in a `brew/*.Brewfile` with a one-line comment above it (the TUI shows it), or the person installs it and `rigger sync` in a terminal offers it.
+A new config: copy it into the repo and add a `links:` (or `seeds:`) entry to a component. A package: add a line in a `brew/*.Brewfile` with a one-line comment above it (the TUI shows it). Then run `rigger validate .`; when the person asks, use the JSON loop below to sync and apply it.
 
 ## Validate
 
@@ -38,4 +38,11 @@ Never commit a token, key, or password; never read or print the secrets file (`~
 
 ## Running rigger
 
-Do not run `rigger sync` or `rigger apply` unless the person asks: they commit, push, and change the machine. Without a terminal they need `--yes`, and `sync --yes` commits every changed file and skips the package questions: check `git status` and tell the person first.
+Run the loop below when the person asks you to sync or apply setup changes. Keep the same flags (such as `--repo` and `--host`) on every call. Never use `--yes`.
+
+1. Run `rigger status --json` and read its single JSON record to understand this machine and its pending setup.
+2. Run `rigger sync --json` with the applicable flags. If it returns `needs_answers`, answer only what the person's request covers, then call `rigger sync --json --answers '<cumulative JSON answers>'` with the same flags. Repeat until it no longer asks questions. Include prior answers on every round; rigger ignores stale answers.
+3. If an `owned_key` question asks whether to keep a value for this machine or share it, answer from what the person said. Ask the person when their intent is unclear. Picks or decisions the request does not cover go to the person; do not guess.
+4. Show every `needs_person` item and every `error.fix` command to the person. Do not run those commands for them.
+
+Accept a result only when stdout contains exactly one valid JSON value. Any other output, including empty or multiple records, is a failure; show the person the captured output. A call that may take a long time can run in the background, with stdout and stderr captured to files, then be read after it finishes. Do not pass `--yes`: JSON mode asks in rounds without it.

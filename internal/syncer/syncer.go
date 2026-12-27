@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/k0nsta/rigger/internal/action"
+	"github.com/k0nsta/rigger/internal/jsonkeys"
 	"github.com/k0nsta/rigger/internal/sh"
 )
 
@@ -118,8 +120,9 @@ func gitProgress(line string) bool {
 
 // Syncer runs git in the setup repo.
 type Syncer struct {
-	Repo   string
-	Runner Runner
+	Repo      string
+	Runner    Runner
+	Overrides map[string]map[string]any
 	// NetTimeout bounds a pull or push (default 90s): long enough to approve an SSH key in an
 	// SSH agent, short enough that a dead network does not hang sync.
 	NetTimeout time.Duration
@@ -127,6 +130,9 @@ type Syncer struct {
 
 // ErrNoAnswer means a pull or push got no answer from the remote in time.
 var ErrNoAnswer = errors.New("no answer from the remote")
+
+// ErrRebaseInProgress means another git rebase must be completed before syncing.
+var ErrRebaseInProgress = errors.New("rebase in progress")
 
 // netGit runs a git command that talks to the remote. ssh runs in batch mode, so a passphrase
 // or host-key question fails at once instead of waiting for a terminal rigger does not have;
@@ -200,6 +206,31 @@ func (s *Syncer) Changes(ctx context.Context) ([]Change, error) {
 		changes = append(changes, ch)
 	}
 	return changes, nil
+}
+
+// RestatOwned refreshes git's index stat for owned paths whose clean contents equal HEAD.
+func (s *Syncer) RestatOwned(ctx context.Context, paths []string) error {
+	for _, path := range paths {
+		if _, err := os.Stat(filepath.Join(s.Repo, filepath.FromSlash(path))); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		clean, err := s.mustGit(ctx, "hash-object", "--path", path, path)
+		if err != nil {
+			return err
+		}
+		head, err := s.mustGit(ctx, "rev-parse", "HEAD:"+path)
+		if err != nil {
+			continue
+		}
+		if strings.TrimSpace(clean) == strings.TrimSpace(head) {
+			if _, err := s.mustGit(ctx, "add", "--", path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // HomePathWarnings reports changed link sources that replace a tilde home path with this
@@ -279,6 +310,14 @@ var credentialContent = regexp.MustCompile(`(?m)oauth_token:\s*\S+|-----BEGIN [A
 // ErrLeak means the gate found a credential in the staged files.
 var ErrLeak = errors.New("possible credential staged")
 
+// LeakError identifies a finding without retaining the matched credential text.
+type LeakError struct{ File, Rule string }
+
+func (e *LeakError) Error() string {
+	return fmt.Sprintf("%s: possible credential staged (%s)", e.File, e.Rule)
+}
+func (e *LeakError) Unwrap() error { return ErrLeak }
+
 // Commit commits exactly files, as they are in the worktree, after the credential gate, and
 // returns the ones it committed. A file that no longer has a change (another session committed
 // or reverted it after the list was shown) is skipped; with none left Commit does nothing. A
@@ -297,17 +336,13 @@ func (s *Syncer) Commit(ctx context.Context, host string, files []string) ([]str
 	for _, c := range changes {
 		byPath[c.Path] = c
 	}
-	var add, picked, commit []string
+	var add, picked []string
 	for _, f := range files {
 		c, ok := byPath[f]
 		if !ok {
 			continue
 		}
 		picked = append(picked, f)
-		commit = append(commit, f)
-		if c.From != "" {
-			commit = append(commit, c.From) // a rename commits its old path's removal too
-		}
 		// `git add` of a staged deletion matches nothing in the worktree or the index and fails
 		if !c.staged() {
 			add = append(add, f)
@@ -321,7 +356,35 @@ func (s *Syncer) Commit(ctx context.Context, host string, files []string) ([]str
 			return nil, err
 		}
 	}
+	// Clean filters can turn a worktree edit into an index blob identical to HEAD.
+	filtered := picked[:0]
+	var commit []string
+	for _, f := range picked {
+		res, err := s.git(ctx, "diff", "--cached", "--quiet", "HEAD", "--", f)
+		if err != nil {
+			return nil, err
+		}
+		if res.Code == 1 {
+			filtered = append(filtered, f)
+			commit = append(commit, f)
+			if c, ok := byPath[f]; ok && c.From != "" {
+				commit = append(commit, c.From)
+			}
+		} else if res.Code != 0 {
+			return nil, fmt.Errorf("git diff --cached %s failed: %s", f, gitReason(res.Output))
+		}
+	}
+	picked = filtered
+	if len(picked) == 0 {
+		return nil, nil
+	}
 	if err := s.gate(ctx, picked); err != nil {
+		if len(add) > 0 {
+			_, _ = s.git(ctx, append([]string{"reset", "-q", "--"}, add...)...)
+		}
+		return nil, err
+	}
+	if err := s.gateOwnedKeys(ctx, picked); err != nil {
 		if len(add) > 0 {
 			_, _ = s.git(ctx, append([]string{"reset", "-q", "--"}, add...)...)
 		}
@@ -335,6 +398,37 @@ func (s *Syncer) Commit(ctx context.Context, host string, files []string) ([]str
 	return picked, nil
 }
 
+func (s *Syncer) gateOwnedKeys(ctx context.Context, files []string) error {
+	for _, file := range files {
+		keys := s.Overrides[filepath.ToSlash(file)]
+		if len(keys) == 0 {
+			continue
+		}
+		head, err := s.mustGit(ctx, "show", "HEAD:"+file)
+		if err != nil {
+			continue
+		}
+		staged, err := s.mustGit(ctx, "show", ":"+file)
+		if err != nil {
+			continue
+		}
+		for key := range keys {
+			a, af, ae := jsonkeys.Get([]byte(head), key)
+			b, bf, be := jsonkeys.Get([]byte(staged), key)
+			if ae != nil || be != nil || af != bf {
+				return fmt.Errorf("%s: staged owned key %q differs from HEAD", file, key)
+			}
+			if af {
+				var av, bv any
+				if json.Unmarshal(a, &av) != nil || json.Unmarshal(b, &bv) != nil || !reflect.DeepEqual(av, bv) {
+					return fmt.Errorf("%s: staged owned key %q differs from HEAD", file, key)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func summarize(files []string) string {
 	if len(files) <= 3 {
 		return strings.Join(files, ", ")
@@ -346,36 +440,36 @@ func summarize(files []string) string {
 func (s *Syncer) gate(ctx context.Context, files []string) error {
 	for _, f := range files {
 		if credentialPaths.MatchString(f) {
-			return fmt.Errorf("%w: %s looks like a credential file", ErrLeak, f)
+			return &LeakError{File: f, Rule: "credential-path"}
 		}
 		data, err := os.ReadFile(filepath.Join(s.Repo, f))
 		if err != nil {
 			continue // deleted files carry nothing new
 		}
 		if m := credentialContent.Find(data); m != nil {
-			return fmt.Errorf("%w: %s contains %q…", ErrLeak, f, redact(m))
+			_ = m
+			return &LeakError{File: f, Rule: "credential-content"}
 		}
 	}
 	res, err := s.Runner.Run(ctx, sh.Cmd{Script: "command -v gitleaks"})
 	if err != nil || res.Code != 0 {
 		return nil //nolint:nilerr // gitleaks is optional
 	}
-	scan, err := s.Runner.Run(ctx, sh.Cmd{Path: "gitleaks", Args: []string{"git", "--pre-commit", "--staged", "--no-banner", "--redact", s.Repo}})
+	scan, err := s.Runner.Run(ctx, sh.Cmd{Path: "gitleaks", Args: []string{"git", "--pre-commit", "--staged", "--no-banner", "--redact", "--report-format", "json", "--report-path", "-", s.Repo}, SplitStdout: true})
 	if err != nil {
 		return err
 	}
 	if scan.Code != 0 {
-		return fmt.Errorf("%w: gitleaks: %s", ErrLeak, sh.LastLines(scan.Output, 6))
+		var findings []struct {
+			File   string `json:"File"`
+			RuleID string `json:"RuleID"`
+		}
+		if json.Unmarshal([]byte(scan.Stdout), &findings) == nil && len(findings) > 0 {
+			return &LeakError{File: findings[0].File, Rule: findings[0].RuleID}
+		}
+		return &LeakError{Rule: "gitleaks"}
 	}
 	return nil
-}
-
-func redact(b []byte) string {
-	s := string(b)
-	if len(s) > 12 {
-		return s[:8]
-	}
-	return s[:min(4, len(s))]
 }
 
 // ErrConflict means pull --rebase hit a conflict and was aborted.

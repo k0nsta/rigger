@@ -178,6 +178,48 @@ func TestBrewApplyTrustsTaps(t *testing.T) {
 	assert.Equal(t, []string{"brew trust --tap acme/apps other/tap"}, lines)
 }
 
+func TestBrewApplyRetriesTap(t *testing.T) {
+	r := mocks.NewMockRunner(gomock.NewController(t))
+	b := Brew{File: "/repo/B", Packages: []BrewPackage{{Kind: KindTap, Name: "acme/apps"}}}
+	p := BrewProbe{Missing: []BrewPackage{{Kind: KindTap, Name: "acme/apps"}}}
+	tap := "brew tap acme/apps"
+	gomock.InOrder(
+		r.EXPECT().Run(gomock.Any(), cmdString(tap)).Return(sh.Result{Code: 1, Output: "Error: invalid syntax in tap!"}, nil),
+		r.EXPECT().Run(gomock.Any(), cmdString(tap)).Return(sh.Result{}, nil),
+		r.EXPECT().Run(gomock.Any(), cmdString("brew trust --tap acme/apps")).Return(sh.Result{}, nil),
+		r.EXPECT().Run(gomock.Any(), cmdString("brew bundle install --no-upgrade --file /repo/B")).Return(sh.Result{}, nil),
+	)
+	require.NoError(t, b.Apply(context.Background(), r, p, nil))
+}
+
+func TestBrewApplyTapFailsTwice(t *testing.T) {
+	r := mocks.NewMockRunner(gomock.NewController(t))
+	b := Brew{File: "/repo/B", Packages: []BrewPackage{{Kind: KindTap, Name: "acme/apps"}}}
+	p := BrewProbe{Missing: []BrewPackage{{Kind: KindTap, Name: "acme/apps"}}}
+	tap := "brew tap acme/apps"
+	gomock.InOrder(
+		r.EXPECT().Run(gomock.Any(), cmdString(tap)).Return(sh.Result{Code: 1, Output: "Error: invalid syntax in tap!"}, nil),
+		r.EXPECT().Run(gomock.Any(), cmdString(tap)).Return(sh.Result{Code: 1, Output: "Error: invalid syntax in tap!"}, nil),
+		r.EXPECT().Run(gomock.Any(), cmdString("brew trust --tap acme/apps")).Return(sh.Result{}, nil),
+		r.EXPECT().Run(gomock.Any(), cmdString("brew bundle install --no-upgrade --file /repo/B")).Return(sh.Result{Code: 1}, nil),
+	)
+	require.ErrorContains(t, b.Apply(context.Background(), r, p, nil), "brew bundle failed (exit 1)")
+}
+
+func TestBrewApplySkipsPresentTap(t *testing.T) {
+	r := mocks.NewMockRunner(gomock.NewController(t))
+	b := Brew{File: "/repo/B", Packages: []BrewPackage{{Kind: KindTap, Name: "acme/apps"}}}
+	p := BrewProbe{
+		Missing:   []BrewPackage{{Kind: KindBrew, Name: "acme/apps/tool"}},
+		Installed: []BrewPackage{{Kind: KindTap, Name: "acme/apps"}},
+	}
+	gomock.InOrder(
+		r.EXPECT().Run(gomock.Any(), cmdString("brew trust --tap acme/apps")).Return(sh.Result{}, nil),
+		r.EXPECT().Run(gomock.Any(), cmdString("brew bundle install --no-upgrade --file /repo/B")).Return(sh.Result{}, nil),
+	)
+	require.NoError(t, b.Apply(context.Background(), r, p, nil))
+}
+
 func names(pkgs []BrewPackage) []string {
 	out := make([]string, 0, len(pkgs))
 	for _, p := range pkgs {

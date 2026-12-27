@@ -310,10 +310,39 @@ func TestGateRefusesCredentials(t *testing.T) {
 			before := git(t, a.Repo, "rev-parse", "HEAD")
 			_, err := a.Commit(ctx, "a", []string{path})
 			require.ErrorIs(t, err, ErrLeak)
+			var leak *LeakError
+			require.ErrorAs(t, err, &leak)
+			assert.Equal(t, path, leak.File)
+			assert.NotContains(t, err.Error(), "abcdefghijklmnopqrstuvwxyz")
 			assert.Equal(t, before, git(t, a.Repo, "rev-parse", "HEAD"), "nothing committed")
 			assert.Empty(t, strings.TrimSpace(git(t, a.Repo, "diff", "--cached", "--name-only")), "unstaged again")
 		})
 	}
+}
+
+func TestGateParsesGitleaksJSONReportFromStdout(t *testing.T) {
+	r := mocks.NewMockRunner(gomock.NewController(t))
+	r.EXPECT().Run(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, c sh.Cmd) (sh.Result, error) {
+		assert.Equal(t, "command -v gitleaks", c.String())
+		return sh.Result{Code: 0}, nil
+	})
+	r.EXPECT().Run(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, c sh.Cmd) (sh.Result, error) {
+		assert.Equal(t, "gitleaks", c.Path)
+		assert.Contains(t, c.Args, "--report-path")
+		assert.Contains(t, c.Args, "-")
+		assert.True(t, c.SplitStdout)
+		return sh.Result{
+			Output: "gitleaks: scan complete\n",
+			Stdout: `[{"File":"secrets.env","RuleID":"aws-access-token"}]`,
+			Code:   1,
+		}, nil
+	})
+	s := &Syncer{Repo: t.TempDir(), Runner: r}
+	err := s.gate(context.Background(), nil)
+	var leak *LeakError
+	require.ErrorAs(t, err, &leak)
+	assert.Equal(t, "secrets.env", leak.File)
+	assert.Equal(t, "aws-access-token", leak.Rule)
 }
 
 // commit runs s.Commit, requires no error and returns what it committed.
@@ -328,6 +357,18 @@ func TestCommitNothing(t *testing.T) {
 	a, _ := machines(t)
 	assert.Empty(t, commit(t, a, "a", nil))
 	assert.Equal(t, 0, a.Ahead(context.Background()))
+}
+
+func TestCommitRejectsChangedOwnedKey(t *testing.T) {
+	repo := testutil.Tree(t, map[string]string{"settings.json": "{\"model\":\"shared\"}\n"})
+	git(t, repo, "init", "-q", "-b", "main")
+	git(t, repo, "add", "settings.json")
+	git(t, repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init")
+	sy := &Syncer{Repo: repo, Runner: sh.NewExec(t.TempDir()), Overrides: map[string]map[string]any{"settings.json": {"model": "opus"}}}
+	testutil.WriteFile(t, filepath.Join(repo, "settings.json"), "{\"model\":\"half-written\"}\n")
+	committed, err := sy.Commit(context.Background(), "box", []string{"settings.json"})
+	assert.ErrorContains(t, err, "staged owned key \"model\" differs from HEAD")
+	assert.Empty(t, committed)
 }
 
 // The picked files were committed by another session while sync's prompt was open.

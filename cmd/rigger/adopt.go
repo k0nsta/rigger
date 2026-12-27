@@ -32,14 +32,28 @@ func (c *cli) adopt(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	c.rememberSecrets(s)
+	lock, err := app.AcquireLock(ctx, s.Home, s.Repo)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Close() }()
 	c.noteElsewhere(s)
+	adopted := make([]app.AdoptResult, 0, len(paths))
 	for _, p := range paths {
-		msg, err := s.Adopt(ctx, p)
+		result, err := s.Adopt(ctx, p)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(c.out, msg)
+		adopted = append(adopted, result)
+		if !c.jsonMode {
+			fmt.Fprintln(c.out, result.Message)
+		}
 	}
-	fmt.Fprintln(c.out, "share it with: rigger sync")
+	if c.jsonMode {
+		c.jsonData = map[string]any{"adopted": adopted, "share_with": "rigger sync"}
+	} else {
+		fmt.Fprintln(c.out, "share it with: rigger sync")
+	}
 	return nil
 }

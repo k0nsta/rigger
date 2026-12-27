@@ -19,6 +19,11 @@ func (c *cli) interactive(ctx context.Context, f sessionFlags) error {
 	if err != nil {
 		return err
 	}
+	lock, err := app.AcquireLock(ctx, s.Home, s.Repo)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Close() }()
 	c.noteElsewhere(s)
 	cfg := tui.Config{
 		Host:       s.Host,
