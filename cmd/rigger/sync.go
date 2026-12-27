@@ -636,6 +636,7 @@ func (d *syncDependencies) Push(ctx context.Context) error {
 		return err
 	}
 	d.pushed = true
+	d.ahead = d.syncer.Ahead(ctx)
 	return nil
 }
 

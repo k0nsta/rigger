@@ -127,6 +127,29 @@ func TestSyncJSONFileSkipAndNoPushRound(t *testing.T) {
 	assert.Equal(t, float64(0), second["ahead"])
 }
 
+func TestSyncJSONPushLeavesNothingAhead(t *testing.T) {
+	repo, _ := syncRepo(t)
+	testutil.WriteFile(t, filepath.Join(repo, "zsh", ".zshrc"), "# local edit\n")
+	c, _ := newCLI(t, false)
+	answers := map[string]string{}
+	var record map[string]any
+	for range 5 {
+		record = runSyncJSON(t, c, append([]string{"sync", "--repo", repo, "--host", "box"}, syncAnswerArgs(answers)[1:]...)...)
+		if record["state"] != "needs_answers" {
+			break
+		}
+		for _, q := range syncQuestions(t, record) {
+			answers[q["id"].(string)] = "later"
+			if q["kind"] == "file" {
+				answers[q["id"].(string)] = "commit"
+			}
+		}
+	}
+	require.Equal(t, "done", record["state"], "%#v", record)
+	assert.Equal(t, true, record["pushed"])
+	assert.Equal(t, float64(0), record["ahead"], "a pushed commit is no longer ahead")
+}
+
 func TestSyncJSONKeysRound(t *testing.T) {
 	repo, _ := syncRepo(t)
 	manifestPath := filepath.Join(repo, "manifest.yaml")
